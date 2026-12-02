@@ -239,7 +239,13 @@ class PARSeqDigitRecognizer:
             model = torch.hub.load("baudm/parseq", self.arch, pretrained=not has_checkpoint, trust_repo=True)
         if has_checkpoint:
             state = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
-            model.load_state_dict(state["model"] if "model" in state else state)
+            state_dict = state.get("model", state)
+            # Official PARSeq weights contain the inner network. Fine-tuned
+            # checkpoints saved here contain the Lightning wrapper.
+            if state_dict.keys() == model.model.state_dict().keys():
+                model.model.load_state_dict(state_dict)
+            else:
+                model.load_state_dict(state_dict)
 
         model = model.to(self.device).eval()
         self._model = model
