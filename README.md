@@ -19,6 +19,9 @@ flowchart TD
     J --> W[按球员、动作、片段检索 → 视频剪辑]
 ```
 
+
+本分支包含读取现有 RF-DETR + MOTIP 轨迹的 Shot ReID 实验流程。使用 `python -m cli.shot_reid --help` 查看命令行参数，或打开 [BARD/E-BARD 评测 Notebook](notebooks/reid_light_full_pipeline.ipynb)。
+
 ## ID 与时间
 
 | 字段 | 含义 |

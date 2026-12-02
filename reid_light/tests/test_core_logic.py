@@ -1,0 +1,585 @@
+"""Pure-CPU unit tests verifying every core algorithmic contract of reid_light."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import numpy as np
+
+from reid_light.config import Step1CleanConfig, Step3JNRConfig, Step5GalleryConfig
+from reid_light.schemas import (
+    AppearanceRepresentation,
+    FrameObservation,
+    NumberPrediction,
+    TeamPrediction,
+    Tracklet,
+    normalize_jersey_label,
+)
+from reid_light.step1_track_clean import TrackletCleaner
+from reid_light.step2_team_cluster import MatchTeamClusterer
+from reid_light.step3_jersey_ocr import aggregate_tracklet_number_probabilities
+from reid_light.step4_appearance_reid import l2_normalize
+from reid_light.step5_matcher_gallery import MatchIdentityGallery, same_shot_continuations
+
+
+def _solid_crop(rgb: tuple[int, int, int], h: int = 96, w: int = 48) -> np.ndarray:
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:, :] = rgb
+    # Add a crisp white/gray stripe so Laplacian sharpness > min_sharpness_laplacian
+    img[h // 3 : h // 3 + 6, w // 4 : 3 * w // 4] = (255 - rgb[0], 255 - rgb[1], 255 - rgb[2])
+    return img
+
+
+def test_normalize_jersey_preserves_double_zero_vs_zero():
+    assert normalize_jersey_label("00") == "00"
+    assert normalize_jersey_label("0") == "0"
+    assert normalize_jersey_label(0) == "0"
+    assert normalize_jersey_label("08") == "8"
+    assert normalize_jersey_label("23") == "23"
+    assert normalize_jersey_label("nan") is None
+    assert normalize_jersey_label("NaN") is None
+    assert normalize_jersey_label("105") is None
+
+
+def test_step1_overlap_and_id_switch_split():
+    cleaner = TrackletCleaner(
+        Step1CleanConfig(use_pose_keypoints=False, split_gap_frames=4, split_color_jump_threshold=0.20)
+    )
+    # Track 1 starts as bright white jersey (frames 0..4), disappears across occlusion gap,
+    # then switches to pure red jersey (frames 12..16); event occurs at frame 2!
+    obs_t1 = [
+        FrameObservation(frame_idx=f, timestamp_s=f / 30.0, bbox_xyxy=(10, 10, 58, 106), crop_rgb=_solid_crop((235, 235, 235)))
+        for f in range(5)
+    ] + [
+        FrameObservation(frame_idx=f, timestamp_s=f / 30.0, bbox_xyxy=(12, 10, 60, 106), crop_rgb=_solid_crop((210, 25, 25)))
+        for f in range(12, 17)
+    ]
+    t1 = Tracklet(
+        track_uid="clip1:T0001",
+        match_id="m1",
+        clip_id="clip1",
+        raw_track_id=1,
+        observations=obs_t1,
+        event_frame_idx=2,
+        is_target_scorer=True,
+    )
+    # Co-occurring Track 2 heavily overlaps Track 1 at frame 4
+    t2 = Tracklet(
+        track_uid="clip1:T0002",
+        match_id="m1",
+        clip_id="clip1",
+        raw_track_id=2,
+        observations=[
+            FrameObservation(frame_idx=4, timestamp_s=4 / 30.0, bbox_xyxy=(12, 12, 56, 104), crop_rgb=_solid_crop((25, 60, 210)))
+        ],
+    )
+
+    cannot_link = cleaner.annotate_clip_overlaps([t1, t2])
+    assert ("clip1:T0001", "clip1:T0002") in cannot_link
+    assert t1.observations[4].is_occluded is True
+
+    cleaner.populate_quality_and_torso([t1, t2], run_pose=False)
+    parts = cleaner.split_on_id_switch(t1)
+    assert len(parts) == 2
+    assert parts[0].is_target_scorer is True
+    assert parts[1].is_target_scorer is False
+
+
+def test_step2_lab_team_clustering_separates_two_jerseys():
+    clusterer = MatchTeamClusterer()
+    tracks = []
+    for i in range(6):
+        rgb = (235, 235, 235) if i < 3 else (30, 75, 200)
+        obs = FrameObservation(
+            frame_idx=i,
+            timestamp_s=0.0,
+            bbox_xyxy=(0, 0, 48, 96),
+            crop_rgb=_solid_crop(rgb),
+        )
+        tracks.append(Tracklet(track_uid=f"T{i}", match_id="m1", clip_id="c1", raw_track_id=i, observations=[obs]))
+
+    preds = clusterer.fit_predict_match(tracks, allowed_match_colors=["white", "blue"])
+    team_white = {preds[f"T{i}"].team_id for i in range(3)}
+    team_blue = {preds[f"T{i}"].team_id for i in range(3, 6)}
+    assert len(team_white) == 1 and len(team_blue) == 1
+    assert team_white != team_blue
+    assert preds["T0"].color_name == "white"
+    assert preds["T3"].color_name == "blue"
+
+
+def test_step3_number_probability_consolidation_and_abstention():
+    cfg = Step3JNRConfig(legibility_threshold=0.45, min_track_prob=0.50, min_top1_top2_margin=0.18)
+    # 2 blurry frames (low legibility) hallucinate "11", 3 sharp frames read "23" clearly
+    f_idxs = [0, 1, 2, 3, 4]
+    leg = [0.15, 0.20, 0.85, 0.90, 0.80]
+    qual = [0.3, 0.3, 0.9, 0.95, 0.85]
+    dists = [
+        {"11": 0.80, "23": 0.05},
+        {"11": 0.75, "23": 0.05},
+        {"23": 0.82, "11": 0.05},
+        {"23": 0.88, "28": 0.06},
+        {"23": 0.79, "28": 0.08},
+    ]
+    res = aggregate_tracklet_number_probabilities(f_idxs, leg, qual, dists, cfg=cfg)
+    assert res.number == "23"
+    assert res.legible_frame_count == 3
+
+    # Ambiguous tie between "8" and "0" -> must abstain (None)!
+    amb_dists = [{"8": 0.46, "0": 0.42}, {"8": 0.44, "0": 0.45}]
+    amb_res = aggregate_tracklet_number_probabilities([0, 1], [0.9, 0.9], [0.9, 0.9], amb_dists, cfg=cfg)
+    assert amb_res.number is None
+    assert amb_res.abstain_reason in {"low_track_confidence", "ambiguous_top2_margin"}
+
+
+def test_step5_two_pass_gallery_cannot_link_and_manual_cascade():
+    def _make_rep(vec: list[float]) -> AppearanceRepresentation:
+        v = l2_normalize(np.array(vec, dtype=np.float32))
+        return AppearanceRepresentation(
+            embedding=v,
+            frame_embeddings=v[None, :],
+            frame_weights=np.array([1.0], dtype=np.float32),
+            frame_indices=[0],
+        )
+
+    # Clip 1 & Clip 2 tracklets
+    t_anchor_8 = Tracklet("c2:T1", "m1", "c2", 1, [FrameObservation(10, 0.3, (0, 0, 10, 20))])
+    t_anchor_23 = Tracklet("c2:T2", "m1", "c2", 2, [FrameObservation(10, 0.3, (50, 0, 60, 20))])
+    # Query in Clip 1: unnumbered, looks very close to #8
+    t_query_ok = Tracklet("c1:T1", "m1", "c1", 1, [FrameObservation(5, 0.1, (0, 0, 10, 20))])
+    # Simultaneous track in Clip 2 at frame 10: ALSO looks close to #8, but co-occurs with t_anchor_8!
+    t_cooccur_conflict = Tracklet("c2:T3", "m1", "c2", 3, [FrameObservation(10, 0.3, (80, 0, 90, 20))])
+    # Ambiguous unknown player (two tracks from clips 3 & 4 that look identical to each other, far from #8 and #23)
+    t_unk_a = Tracklet("c3:T1", "m1", "c3", 1, [FrameObservation(1, 0.0, (0, 0, 10, 20))])
+    t_unk_b = Tracklet("c4:T1", "m1", "c4", 1, [FrameObservation(1, 0.0, (0, 0, 10, 20))])
+
+    tracks = [t_query_ok, t_anchor_8, t_anchor_23, t_cooccur_conflict, t_unk_a, t_unk_b]
+    teams = {t.track_uid: TeamPrediction(team_id=0, color_name="white", confidence=0.95) for t in tracks}
+    numbers = {
+        "c2:T1": NumberPrediction(number="8", confidence=0.92),
+        "c2:T2": NumberPrediction(number="23", confidence=0.90),
+        "c1:T1": NumberPrediction(number=None, abstain_reason="no_legible_frames"),
+        "c2:T3": NumberPrediction(number=None, abstain_reason="no_legible_frames"),
+        "c3:T1": NumberPrediction(number=None, abstain_reason="no_legible_frames"),
+        "c4:T1": NumberPrediction(number=None, abstain_reason="no_legible_frames"),
+    }
+    apps = {
+        "c2:T1": _make_rep([1.0, 0.0, 0.0, 0.0]),
+        "c2:T2": _make_rep([0.0, 1.0, 0.0, 0.0]),
+        "c1:T1": _make_rep([0.98, 0.10, 0.0, 0.0]),
+        "c2:T3": _make_rep([0.99, 0.05, 0.0, 0.0]),
+        "c3:T1": _make_rep([0.0, 0.0, 1.0, 0.0]),
+        "c4:T1": _make_rep([0.0, 0.02, 0.99, 0.0]),
+    }
+
+    gallery = MatchIdentityGallery(
+        match_id="m1",
+        cfg=Step5GalleryConfig(abs_cosine_dist_threshold=0.20, min_rival_margin=0.05, pending_cluster_dist=0.15),
+    )
+    decisions = gallery.resolve_all(
+        tracks,
+        teams=teams,
+        numbers=numbers,
+        appearances=apps,
+        cannot_link={("c2:T1", "c2:T3")},
+    )
+
+    # Even though c1:T1 came from an earlier clip than c2:T1, global two-pass matched it to #8!
+    assert decisions["c1:T1"].status == "auto_reid"
+    assert decisions["c1:T1"].jersey_number == "8"
+
+    # c2:T3 co-occurred at frame 10 with #8 -> cannot-link blocked it from merging into #8!
+    assert decisions["c2:T3"].status == "pending_review"
+    assert decisions["c2:T3"].jersey_number is None
+
+    # c3:T1 and c4:T1 were grouped into a single pending mini-cluster so 1 click assigns both!
+    assert decisions["c3:T1"].pending_cluster_id == decisions["c4:T1"].pending_cluster_id
+    cid = decisions["c3:T1"].pending_cluster_id
+    assert cid is not None
+
+    updated = gallery.assign_manual(cid, team_id=0, jersey_number="00")
+    assert updated["c3:T1"].jersey_number == "00"
+    assert updated["c4:T1"].jersey_number == "00"
+
+
+def test_siglip_tensor_and_pooled_output():
+    import torch
+    from types import SimpleNamespace
+    from transformers.feature_extraction_utils import BatchFeature
+
+    from reid_light.config import Step2TeamConfig, Step4ReIDConfig
+    from reid_light.step4_appearance_reid import TrackletAppearanceExtractor
+
+    class Processor:
+        def __call__(self, images, return_tensors):
+            return BatchFeature({"pixel_values": torch.zeros(len(images), 3, 4, 4)})
+
+    crops = [_solid_crop((30, 50, 170)) for _ in range(3)]
+    for wrapped_output in (True, False):
+        class Model:
+            def get_image_features(self, pixel_values):
+                vector = torch.tensor([3.0, 4.0]).expand(len(pixel_values), -1)
+                return SimpleNamespace(pooler_output=vector) if wrapped_output else vector
+
+        model, processor = Model(), Processor()
+        clusterer = MatchTeamClusterer(Step2TeamConfig(backend="siglip"), device="cpu")
+        clusterer._siglip_model, clusterer._siglip_processor = model, processor
+        extractor = TrackletAppearanceExtractor(Step4ReIDConfig(backend="siglip"), device="cpu")
+        extractor._encoder = ("siglip", model, processor)
+        expected = np.tile([0.6, 0.8], (3, 1))
+        np.testing.assert_allclose(clusterer._extract_siglip_batch(crops, batch_size=2), expected)
+        np.testing.assert_allclose(extractor.encode_crops(crops, batch_size=2), expected)
+
+
+def test_step2_single_distinct_feature_uses_one_team():
+    crop = _solid_crop((232, 232, 232))
+    tracks = [
+        Tracklet(str(i), "m", "c", i, [FrameObservation(0, 0, (0, 0, 48, 96), crop_rgb=crop)])
+        for i in range(2)
+    ]
+    predictions = MatchTeamClusterer().fit_predict_match(tracks, allowed_match_colors=iter(["white", "black"]))
+    assert {(p.team_id, p.color_name) for p in predictions.values()} == {(0, "white")}
+
+
+def test_manual_conflict_keeps_gallery_intact_and_unknown_can_be_reviewed():
+    import pytest
+
+    shared_frame = [FrameObservation(0, 0, (0, 0, 10, 20))]
+    anchor = Tracklet("anchor", "m", "c", 1, shared_frame)
+    unknown = Tracklet("query", "m", "c", 2, shared_frame)
+    gallery = MatchIdentityGallery("m")
+    decisions = gallery.resolve_all(
+        [anchor, unknown],
+        {"anchor": TeamPrediction(0, "white")},
+        {"anchor": NumberPrediction("8", 0.95)},
+        {},
+    )
+    pending_id = decisions["query"].pending_cluster_id
+    assert decisions["query"].reason == "unknown_team"
+    with pytest.raises(ValueError):
+        gallery.assign_manual(pending_id, team_id=0, jersey_number="8")
+    assert gallery.pending_clusters == {pending_id: ["query"]}
+    assert gallery.profiles["m:T0:#8"].all_track_uids == ["anchor"]
+
+    gallery.assign_manual("query", team_id=0, jersey_number="00", cascade_rematch=False)
+    assert gallery.decisions["query"].status == "manual"
+    assert gallery.profiles["m:T0:#00"].all_track_uids == ["query"]
+    assert not gallery.pending_clusters
+
+
+def test_occluded_track_provides_no_automatic_evidence():
+    from reid_light.step3_jersey_ocr import TrackletJerseyRecognizer
+    from reid_light.step4_appearance_reid import TrackletAppearanceExtractor
+
+    obs = FrameObservation(
+        0, 0, (0, 0, 48, 96),
+        crop_rgb=_solid_crop((232, 232, 232)), torso_rgb=_solid_crop((232, 232, 232)),
+        is_occluded=True,
+    )
+    track = Tracklet("track", "m", "c", 1, [obs])
+    assert MatchTeamClusterer().fit_predict_match([track]) == {}
+    assert TrackletJerseyRecognizer().predict_tracklets([track])["track"].number is None
+    assert TrackletAppearanceExtractor().extract_tracklets([track]) == {}
+
+
+def test_shooter_requires_repeat_contact_and_clear_rim_evidence():
+    from reid_light.step0_detector_tracker import _scorer_evidence
+
+    shooter = Tracklet("shooter", "m", "c", 1, [
+        FrameObservation(f, f / 10, (0, 0, 20, 80)) for f in (1, 2, 3)
+    ])
+    ball = {f: [(x-1, 18, x+1, 22, .9)] for f, x in [(1, 10), (2, 12), (3, 26), (5, 55), (7, 90)]}
+    kwargs = dict(ball_boxes=ball, hoop_boxes={7:[(82, 16, 98, 24, .9)]}, fps=10, default_event_frame=7)
+    result = _scorer_evidence([shooter], **kwargs)
+    assert result["scorer_track_uid"] == "shooter" and result["release_frame"] in (2, 3)
+    rival = Tracklet("rival", "m", "c", 2, shooter.observations)
+    assert _scorer_evidence([shooter, rival], **kwargs)["scorer_reason"] == "ambiguous_release"
+    kwargs["hoop_boxes"] = {7:[(320, 16, 335, 24, .9)]}
+    assert _scorer_evidence([shooter], **kwargs)["scorer_track_uid"] is None
+
+
+def test_ocr_requires_winner_on_distinct_separated_frames():
+    def recognize(indices, readings):
+        return aggregate_tracklet_number_probabilities(
+            indices, [1.]*len(indices), [1.]*len(indices), readings)
+    assert recognize([2, 2], [{"00":.95}]*2).number is None
+    assert recognize([2, 3], [{"00":.95}]*2).number is None
+    assert recognize([2, 5], [{"00":.99},{"0":.21}]).number is None
+    assert recognize([2, 5], [{"00":.95}]*2).number == "00"
+
+
+def test_pending_clusters_complete_link_and_conflict():
+    import reid_light.step5_matcher_gallery as impl
+    from unittest.mock import patch
+    gallery = MatchIdentityGallery("m", Step5GalleryConfig(pending_cluster_dist=.2))
+    gallery.appearances = {key:key for key in "ABCD"}
+    gallery.cannot_link = {("B","D")}
+    distances = {"AB":.05, "AC":.19, "AD":.07, "BC":.25, "CD":.06}
+    def distance(x,y):
+        return distances["".join(sorted((x,y)))]
+    with patch.object(impl, "track_to_track_distance", side_effect=distance) as metric:
+        clusters = gallery._cluster_pending_tracks(list("ABCD"))
+    assert clusters == [["A","B"],["C","D"]]
+    assert metric.call_count == 5
+
+
+def test_scoreboard_masks_and_last_basket_timing():
+    import cv2
+    from reid_light.scoreboard import ScoreboardReader
+    from reid_light.step0_detector_tracker import _scorer_evidence
+
+    reader = ScoreboardReader([[.25, .5, .45, .9], [.7, .5, .9, .9]], 12)
+    for f in range(24):
+        frame = np.zeros((100, 320, 3), np.uint8)
+        cv2.putText(frame, "4", (85, 83), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        cv2.putText(frame, "0" if f < 12 else "2", (231, 83),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        reader.observe(f, frame)
+    assert reader.last_change()["frame"] == 12
+    evidence = _scorer_evidence([], ball_boxes={4:[(1, 1, 3, 3, .95)]},
+                                hoop_boxes={4:[(0, 0, 4, 4, .95)]},
+                                default_event_frame=None, fps=12, score_change_frame=100)
+    assert evidence["scorer_reason"] == "rim_evidence_outside_score_change_window"
+    overlay = _scorer_evidence([], ball_boxes={4:[(1, 1, 3, 3, .95)]},
+                               hoop_boxes={4:[(0, 0, 4, 4, .95)]},
+                               default_event_frame=None, fps=12, overlay_band=(1,3))
+    assert overlay["arrival_frame"] is None
+
+
+def test_release_pose_only_vetoes_repeated_visible_low_wrists():
+    from reid_light.pipeline import assess_release_pose
+    track = Tracklet("u", "m", "c", 1, [], metadata={"release_frame": 12, "fps": 30})
+    for f in (6, 9, 12, 15):
+        observation = FrameObservation(f, f/30, (0,0,50,100))
+        joints = np.zeros((17,3), dtype=float)
+        joints[[5,6,9,10,11,12],2] = .9
+        joints[[5,6],1] = 20
+        joints[[9,10],1] = 40
+        joints[[11,12],1] = 55
+        observation.keypoints_xyc = joints
+        track.observations.append(observation)
+    assert assess_release_pose(track, .35) == "both_wrists_low"
+    track.observations[-1].keypoints_xyc[9,1] = 15
+    assert assess_release_pose(track, .35) == "raised_wrist"
+    for obs in track.observations:
+        obs.keypoints_xyc[9,2] = .2
+    assert assess_release_pose(track, .35) == "insufficient"
+
+
+def test_verified_reference_and_weak_ocr_open_an_additional_assignment_path():
+    from reid_light.schemas import FrameNumberReading
+    from unittest.mock import patch
+
+    observations = [FrameObservation(1, 0, (0, 0, 10, 20))]
+    tracks = [Tracklet(uid, "m", uid, 1, observations) for uid in ("ref8", "ref9", "query")]
+    team = {t.track_uid: TeamPrediction(0, "yellow") for t in tracks}
+    vec = np.array([1., 0.], dtype=np.float32)
+    rep = AppearanceRepresentation(vec, vec[None], np.ones(1))
+    embeddings = {t.track_uid:rep for t in tracks}
+    numbers = {"ref8": NumberPrediction("8", 1), "ref9": NumberPrediction("9", 1)}
+    ground = frozenset({"ref8", "ref9"})
+    def hint(label):
+        return NumberPrediction(None, posterior={label: .4},
+                                frame_readings=[FrameNumberReading(f, .8, label, .5, .9) for f in (1, 6)])
+    def distance(_, profile):
+        return .05 if profile.jersey_number == "8" else .075
+    with patch("reid_light.step5_matcher_gallery.track_to_profile_distance", side_effect=distance):
+        g = MatchIdentityGallery("m", Step5GalleryConfig(use_ocr_assisted_reid=True))
+        numbers["query"] = hint("8")
+        result = g.resolve_all(tracks, team, numbers, embeddings, verified_track_uids=ground)
+        assert result["ref8"].reason == "verified_reference"
+        assert result["query"].reason == "agreeing_ocr_and_appearance"
+        assert g.profiles["m:T0:#8"].anchor_track_uids == ["ref8"]
+        numbers["query"] = hint("9")
+        assert g.resolve_all(tracks, team, numbers, embeddings, verified_track_uids=ground)["query"].status == "pending_review"
+        single = [tracks[0], tracks[-1]]
+        numbers["query"] = NumberPrediction(None)
+        result = g.resolve_all(single, team, numbers, embeddings, verified_track_uids=ground)
+        assert result["query"].reason == "single_candidate_needs_ocr_confirmation"
+        g.cfg.use_ocr_assisted_reid = False
+        numbers["query"] = hint("8")
+        assert g.resolve_all(tracks, team, numbers, embeddings, verified_track_uids=ground)["query"].status == "pending_review"
+
+
+def test_multiclip_reid_needs_two_distinct_verified_reference_clips():
+    from unittest.mock import patch
+
+    tracks = [
+        Tracklet(uid, "m", clip, i, [FrameObservation(i, 0, (0, 0, 20, 40))])
+        for i, (uid, clip) in enumerate((("a", "c1"), ("b", "c2"), ("q", "c3")))
+    ]
+    teams = {t.track_uid: TeamPrediction(0, "yellow") for t in tracks}
+    vec = np.array([1., 0.], dtype=np.float32)
+    app = {t.track_uid: AppearanceRepresentation(vec, vec[None], np.ones(1)) for t in tracks}
+    numbers = {"a": NumberPrediction("8", 1), "b": NumberPrediction("8", 1)}
+    bank = frozenset({"a", "b"})
+    gallery = MatchIdentityGallery("m", Step5GalleryConfig(
+        use_ocr_assisted_reid=True, use_verified_multiclip_reid=True
+    ))
+    with patch("reid_light.step5_matcher_gallery.track_to_track_distance", return_value=.05):
+        result = gallery.resolve_all(tracks, teams, numbers, app, verified_track_uids=bank)
+        assert result["q"].reason == "two_verified_reference_clips"
+        tracks[1].clip_id = "c1"
+        result = gallery.resolve_all(tracks, teams, numbers, app, verified_track_uids=bank)
+        assert result["q"].reason == "single_candidate_needs_ocr_confirmation"
+        tracks[1].clip_id = "c2"
+        result = gallery.resolve_all(tracks, teams, numbers, app, verified_track_uids=frozenset({"a"}))
+        assert result["q"].status == "pending_review"
+
+
+def test_same_shot_continuity_requires_unique_motion_and_confirmed_identity():
+    def moving_track(uid, first_frame, x=10, cuts=()):
+        obs = [FrameObservation(f, f / 25, (x + f, 0, x + f + 40, 100))
+               for f in (first_frame, first_frame + 2, first_frame + 4)]
+        return Tracklet(uid, "match", "clip", first_frame, obs, metadata={"shot_cut_frames": cuts})
+
+    source = moving_track("source", 0)
+    target = moving_track("target", 8)
+    next_fragment = moving_track("next", 19)
+    assert same_shot_continuations([source, target], .5) == [("source", "target")]
+    assert same_shot_continuations([source, target, moving_track("ambiguous", 10, x=12)], .5) == []
+    assert same_shot_continuations([source, moving_track("across_cut", 8, cuts=(6,))], .5) == []
+    assert same_shot_continuations([source, moving_track("far", 8, x=130)], .5) == []
+
+    tracks = [source, target, next_fragment, moving_track("rival", 0, x=180)]
+    team = TeamPrediction(0, "yellow", 1.0)
+    teams = {t.track_uid: team for t in tracks}
+    numbers = {"source": NumberPrediction("8", 1.0), "rival": NumberPrediction("15", 1.0)}
+    vec = np.array([1., 0.], dtype=np.float32)
+    representation = AppearanceRepresentation(vec, vec[None, :], np.ones(1))
+    apps = {t.track_uid: representation for t in tracks}
+    gallery = MatchIdentityGallery("match", Step5GalleryConfig(use_same_shot_continuity=True))
+    decisions = gallery.resolve_all(tracks, teams, numbers, apps, verified_track_uids=frozenset({"source"}))
+    assert decisions["target"].jersey_number == "8"
+    assert decisions["target"].reason == "same_shot_continuation_from:source"
+    assert decisions["next"].status == "pending_review"
+    assert gallery.summary_stats()["same_shot_continuation"] == 1
+
+    decisions = gallery.resolve_all(tracks, teams, numbers, apps, cannot_link={("source", "target")})
+    assert decisions["target"].reason != "same_shot_continuation_from:source"
+
+
+def test_simultaneous_reid_claims_give_identity_to_stronger_evidence():
+    observations = [FrameObservation(10, .4, (0., 0., 40., 100.))]
+    tracks = [
+        Tracklet(uid, "match", clip, i, observations)
+        for i, (uid, clip) in enumerate([("a-weak", "query"), ("z-strong", "query"), ("seed8", "ref"), ("seed23", "ref")])
+    ]
+
+    def appearance(vector):
+        v = l2_normalize(np.array(vector, dtype=np.float32))
+        return AppearanceRepresentation(v, v[None, :], np.ones(1))
+
+    teams = {t.track_uid: TeamPrediction(0, "yellow", .99) for t in tracks}
+    numbers = {"seed8": NumberPrediction("8", .98), "seed23": NumberPrediction("23", .98)}
+    appearances = {
+        "seed8": appearance([1., 0.]),
+        "seed23": appearance([.55, .84]),
+        "z-strong": appearance([1., 0.]),
+        "a-weak": appearance([.96, .28]),
+    }
+    gallery = MatchIdentityGallery("match")
+    decisions = gallery.resolve_all(tracks, teams, numbers, appearances)
+    assert decisions["z-strong"].jersey_number == "8"
+    assert decisions["a-weak"].status == "pending_review"
+    assert decisions["a-weak"].reason == "same_time_stronger_appearance_claim"
+    assert decisions["a-weak"].candidate_rankings[0][0] == decisions["z-strong"].player_id
+
+
+def test_motip_match_import_reads_native_clips_and_rejects_mixed_inputs(tmp_path):
+    import json
+    import cv2
+    import pytest
+
+    from reid_light.step0_detector_tracker import load_motip_match_exports
+
+    metadata_dir = tmp_path / "clip" / "tracking"
+    metadata_dir.mkdir(parents=True)
+    rows = [
+        {"video_id": "clip", "frame_idx": f, "timestamp_s": f / 25, "track_id": 42,
+         "bbox_xyxy": [4., 6., 26., 42.], "det_score": .8, "category_id": 0,
+         "source": "motip_sportsmot"}
+        for f in (0, 2, 4)
+    ]
+    jsonl = metadata_dir / "tracks.jsonl"
+    jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    meta = {"video_id": "clip", "fps": 25, "width": 64, "height": 64, "processed_frames": 5}
+    (metadata_dir / "video_meta.json").write_text(json.dumps(meta))
+    video = tmp_path / "clip.avi"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 25, (64, 64))
+    assert writer.isOpened()
+    for f in range(5):
+        writer.write(np.full((64, 64, 3), 20 if f < 3 else 220, dtype=np.uint8))
+    writer.release()
+
+    args = (tmp_path, {"clip": video})
+    [track] = load_motip_match_exports(*args, match_id="match", scorer_track_ids={"clip": 42})["clip"]
+    assert track.is_target_scorer
+    assert track.track_uid == "clip:T0042"
+    assert track.metadata["shot_cut_frames"] == (3,)
+    assert track.observations[-1].crop_rgb.shape == (36, 22, 3)
+    with pytest.raises(ValueError, match="video IDs"):
+        rows[-1]["video_id"] = "other"
+        jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        load_motip_match_exports(*args, match_id="match")
+
+
+def test_whole_clip_reid_evaluation_counts_false_archives_for_unseen_players():
+    from reid_light.eval.benchmarks import run_masked_number_reid_simulation
+
+    tracks = [Tracklet(uid, "m", clip, i, [FrameObservation(5, .2, (1, 1, 10, 30))])
+              for i, (uid, clip) in enumerate((("a", "clip1"), ("b", "clip2")))]
+    teams = {t.track_uid: TeamPrediction(0, "black") for t in tracks}
+    vec = np.array([1., 0.], dtype=np.float32)
+    reps = {t.track_uid: AppearanceRepresentation(vec, vec[None, :], np.ones(1)) for t in tracks}
+    curves = run_masked_number_reid_simulation(
+        tracks, teams, reps, {"a": "8", "b": "12"}, abs_thresholds=(.24,), split_by_clip=True,
+    )
+    [row] = curves
+    assert row["total_masked_queries"] == 1
+    assert row["known_queries"] == 0
+    assert row["unseen_identity_queries"] == 1
+    assert row["unseen_identity_assigned"] == 1
+    assert row["auto_correct"] == 0
+
+
+def test_role_review_supports_legacy_and_updated_features():
+    from reid_light.role_context import annotate_role_context, role_features
+
+    boxes = [(0.25, 0.3, .1, .2), (0.55, 0.65, .09, .2)]
+    tracks = []
+    for uid, (x, y, w, h) in zip(("a", "b"), boxes):
+        box = ((x-w/2)*100, (y-h/2)*100, (x+w/2)*100, (y+h/2)*100)
+        tracks.append(Tracklet(uid, "m", "clip", 0, [FrameObservation(f, f/25, box) for f in range(4)]))
+    for version in (1, 2):
+        columns = role_features(boxes, version=version).shape[1]
+        w = {"mean": np.zeros(columns), "scale": np.ones(columns), "W0": np.zeros((columns, 1)),
+             "b0": np.zeros(1), "W1": np.zeros((1, 1)), "b1": np.zeros(1),
+             "W2": np.zeros((1, 1)), "b2": np.array([5.0]), "threshold": .95}
+        if version == 2:
+            w["feature_version"] = version
+        annotate_role_context(tracks, (100, 100), w)
+        assert all(t.metadata["review_referee"] for t in tracks)
+        assert all(o.role == "player" for t in tracks for o in t.observations)
+
+
+def test_manually_excluding_pending_non_player_keeps_other_cluster_members():
+    tracks = [Tracklet(uid, "m", uid, i, [FrameObservation(0, 0., (0, 0, 40, 100))],
+                       is_target_scorer=True) for i, uid in enumerate(("a", "b"))]
+    teams = {t.track_uid: TeamPrediction(0, "white") for t in tracks}
+    vec = np.array([1., 0.], dtype=np.float32)
+    reps = {t.track_uid: AppearanceRepresentation(vec, vec[None, :], np.ones(1)) for t in tracks}
+    gallery = MatchIdentityGallery("m")
+    gallery.resolve_all(tracks, teams, {}, reps)
+    cid = gallery.decisions["a"].pending_cluster_id
+    assert set(gallery.pending_clusters[cid]) == {"a", "b"}
+    gallery.mark_pending_non_player("a")
+    assert gallery.decisions["a"].reason == "confirmed_non_player"
+    assert gallery.teams["a"].is_referee
+    assert not gallery.tracklets["a"].is_target_scorer
+    assert gallery.pending_clusters[cid] == ["b"]
+    assert gallery.summary_stats()["referee_filtered"] == 1

@@ -1,0 +1,71 @@
+# Shot ReID · basket_cut server defaults
+
+paths:
+  datasets_root: "runtime/data"
+  local_cache_root: "runtime/cache/reid"
+  checkpoints_dir: "runtime/models/reid"
+  outputs_dir: "runtime/outputs/reid"
+
+window:
+  pre_event_s: 5.0
+  post_event_s: 3.0
+
+step0_detection:
+  hf_repo_id: "GabrieleGiudici/E-BARD-detection-models"
+  hf_filename: "BODD_yolov8n_0001.pt"
+  imgsz: 704
+  conf_threshold: 0.25
+  iou_threshold: 0.50
+  tracker_type: "bytetrack.yaml"
+  # 两个得分数字框，坐标相对于图像宽高。其他转播画面继续用球与筐定位。
+  scoreboard_regions_by_match:
+    bkn-vs-det-0022400861:
+      - [0.135, 0.9125, 0.18516, 0.95833]
+      - [0.3039, 0.9125, 0.35391, 0.95833]
+
+step1_clean:
+  pose_model: "yolov8n-pose.pt"
+  use_pose_keypoints: true
+  keypoint_conf_threshold: 0.35
+  max_overlap_fraction: 0.35
+  min_sharpness_laplacian: 8.0
+  min_width: 20
+  min_height: 48
+  torso_shrink_x: 0.16
+  torso_top_y: 0.14
+  torso_bottom_y: 0.54
+  split_gap_frames: 6
+  split_overlap_trigger: 0.40
+  split_color_jump_threshold: 0.38
+  split_embed_cosine_jump: 0.42
+  max_samples_per_track: 16
+
+step2_team:
+  backend: "lab"  # 可选: "lab" (0显存极速主色聚类) 或 "siglip" (轻量视觉编码聚类)
+  siglip_model: "google/siglip-base-patch16-224"
+  filter_referee_outlier: true
+  referee_outlier_quantile: 0.96
+
+step3_jnr:
+  legibility_backbone: "mobilenetv3_small_100"
+  legibility_threshold: 0.45
+  parseq_arch: "parseq"  # torch.hub baudm/parseq: "parseq" (~24M) 或 "parseq_tiny" (~6M)
+  min_track_prob: 0.52
+  min_top1_top2_margin: 0.18
+  min_legible_frames: 1
+  min_winner_frame_span: 2  # 赢家号码至少在相隔两帧的可读图像上各获一次首选
+
+step4_reid:
+  backend: "siglip"  # 同队外观检索；OSNet-AIN 仍可用于基线对比
+  osnet_weights: "osnet_ain_x1_0_msmt17.pt"
+  siglip_model: "google/siglip-base-patch16-224"
+  body_weight: 0.65
+  torso_weight: 0.35
+  top_k_frames: 8
+
+step5_gallery:
+  abs_cosine_dist_threshold: 0.24
+  single_candidate_scale: 0.80
+  min_rival_margin: 0.04
+  max_prototypes_per_player: 8
+  pending_cluster_dist: 0.18

@@ -1,0 +1,14 @@
+# Install torch and torchvision for the server CUDA driver first.
+numpy>=1.26,<3
+opencv-python>=4.8,<5
+scikit-learn>=1.4,<2
+PyYAML>=6,<7
+ultralytics>=8.3,<9
+timm>=1.0.3,<2
+transformers>=4.49,<6
+huggingface_hub>=0.28,<2
+pytorch-lightning>=2.2,<3
+nltk>=3.8,<4
+editdistance>=0.8,<1
+ipywidgets>=8,<9
+pytest>=7,<10
