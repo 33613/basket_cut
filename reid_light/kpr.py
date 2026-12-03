@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ from reid_light.step4_appearance_reid import l2_normalize
 
 
 _KPR_WORKER = """
-import os
+import json
 import sys
 from pathlib import Path
 import numpy as np
@@ -24,7 +25,7 @@ import numpy as np
 repo_root, kpr_root, config_path, ckpt_path, expected_sha, in_npz, out_npz, batch_s, use_gpu_s = sys.argv[1:10]
 sys.path.insert(0, repo_root)
 
-from pipeline.identity.kpr_backend import KPRBackend
+from pipeline.identity.kpr_backend import KPRBackend, KPRPromptChannelMismatch
 from tools.models.kpr_checkpoint import sha256_file
 
 actual_sha = sha256_file(Path(ckpt_path))
@@ -59,9 +60,10 @@ emb_none = emb_none_t.numpy().astype(np.float32)
 vis_none = vis_none_t.numpy().astype(np.float32)
 del backend_none
 
-emb_kp = emb_none.copy()
-vis_kp = vis_none.copy()
+outputs = dict(emb_none=emb_none, vis_none=vis_none)
 kp_indices = [i for i, flag in enumerate(has_kp) if bool(flag)]
+prompt_diagnostics = dict(status="no_valid_keypoints", unprompted_frames=len(crops),
+                          keypoint_frames=len(kp_indices), prompted_frames=0)
 if kp_indices:
     backend_kp = KPRBackend(
         kpr_root=Path(kpr_root),
@@ -75,17 +77,21 @@ if kp_indices:
         {"image": crops[i], "keypoints_xyc": kps[i], "negative_kps": empty_neg}
         for i in kp_indices
     ]
-    emb_p_t, vis_p_t = backend_kp.extract(prompted_samples, batch_size=batch_size)
-    emb_kp[kp_indices] = emb_p_t.numpy().astype(np.float32)
-    vis_kp[kp_indices] = vis_p_t.numpy().astype(np.float32)
+    try:
+        emb_p_t, vis_p_t = backend_kp.extract(prompted_samples, batch_size=batch_size)
+    except KPRPromptChannelMismatch as exc:
+        prompt_diagnostics.update(status="incompatible_channels", generated_channels=exc.actual_channels,
+                                  expected_channels=exc.expected_channels)
+        print(f"KPR keypoint comparison skipped. {exc}", file=sys.stderr, flush=True)
+    else:
+        emb_kp = emb_none.copy()
+        vis_kp = vis_none.copy()
+        emb_kp[kp_indices] = emb_p_t.numpy().astype(np.float32)
+        vis_kp[kp_indices] = vis_p_t.numpy().astype(np.float32)
+        outputs.update(emb_kp=emb_kp, vis_kp=vis_kp)
+        prompt_diagnostics.update(status="completed", prompted_frames=len(kp_indices))
 
-np.savez_compressed(
-    out_npz,
-    emb_none=emb_none,
-    vis_none=vis_none,
-    emb_kp=emb_kp,
-    vis_kp=vis_kp,
-)
+np.savez_compressed(out_npz, **outputs, prompt_diagnostics=json.dumps(prompt_diagnostics))
 """
 
 
@@ -185,7 +191,7 @@ def build_kpr_representation(
 
 
 class KPRSubprocessExtractor:
-    """Extract both unprompted and keypoint-prompted KPR representations in its isolated env."""
+    """Extract unprompted and, when supported, keypoint-prompted representations."""
 
     def __init__(
         self,
@@ -216,11 +222,12 @@ class KPRSubprocessExtractor:
         self.device = device
         self.batch_size = batch_size
         self.expected_sha256 = PUBLISHED_SHA256 if expected_sha256 is None else expected_sha256
+        self.prompt_diagnostics: dict[str, int | str] = {}
 
     def extract_both_modes(
         self,
         tracklets: Sequence[Tracklet],
-    ) -> tuple[dict[str, AppearanceRepresentation], dict[str, AppearanceRepresentation]]:
+    ) -> tuple[dict[str, AppearanceRepresentation], dict[str, AppearanceRepresentation] | None]:
         from pipeline.identity.archive import keypoints_for_crop
 
         bgr_crops: list[np.ndarray] = []
@@ -256,7 +263,9 @@ class KPRSubprocessExtractor:
                 owners.append((t.track_uid, o.frame_idx, max(0.05, float(o.quality_score))))
 
         if not bgr_crops:
-            return {}, {}
+            self.prompt_diagnostics = dict(status="no_usable_crops", unprompted_frames=0,
+                                           keypoint_frames=0, prompted_frames=0)
+            return {}, None
 
         try:
             import torch
@@ -293,15 +302,13 @@ class KPRSubprocessExtractor:
                 check=True,
             )
             with np.load(out_npz, allow_pickle=False) as res:
-                emb_none = res["emb_none"]
-                vis_none = res["vis_none"]
-                emb_kp = res["emb_kp"]
-                vis_kp = res["vis_kp"]
+                self.prompt_diagnostics = json.loads(res["prompt_diagnostics"].item())
+                unprompted = self._group_by_track(owners, res["emb_none"], res["vis_none"], "kpr_sports_none")
+                prompted = None
+                if self.prompt_diagnostics["status"] == "completed":
+                    prompted = self._group_by_track(owners, res["emb_kp"], res["vis_kp"], "kpr_sports_keypoints")
 
-        return (
-            self._group_by_track(owners, emb_none, vis_none, "kpr_sports_none"),
-            self._group_by_track(owners, emb_kp, vis_kp, "kpr_sports_keypoints"),
-        )
+        return unprompted, prompted
 
     @staticmethod
     def _group_by_track(

@@ -968,6 +968,9 @@ def test_gallery_resolves_kpr_part_representations_and_preserves_frozen_anchors(
     assert g_none.decisions["qry_9"].status == "auto_reid"
     assert g_none.decisions["qry_9"].player_id == "M01:T0:#9"
     assert g_kp.profiles["M01:T0:#9"].anchor_track_uids == ["anc_9"]
+    extractor.extract_both_modes.return_value = (kpr_reps, None)
+    g_none, g_kp = gallery_with_kpr(baseline, extractor)
+    assert g_kp is None and g_none.decisions["qry_9"].status == "auto_reid"
 
     base_rows = [dict(reid_segment_correct=True, identity_assigned=False,
                       correct_identity_in_gallery=True, correct_identity_rank_in_exported_top5=2)]
@@ -988,6 +991,7 @@ def test_gallery_resolves_kpr_part_representations_and_preserves_frozen_anchors(
 
 def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
     import hashlib
+    from subprocess import CalledProcessError
     import pytest
     import torch
     from reid_light.kpr import KPRSubprocessExtractor
@@ -1009,13 +1013,19 @@ def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
     )
     (pkg / "kpr_backend.py").write_text(
         "import torch\n"
+        "class KPRPromptChannelMismatch(RuntimeError):\n"
+        "    def __init__(self, actual, expected):\n"
+        "        self.actual_channels, self.expected_channels = actual, expected\n"
         "class KPRBackend:\n"
-        "    def __init__(self, *, prompt_mode, **kw): self.mode = prompt_mode\n"
+        "    def __init__(self, *, prompt_mode, config_path, **kw):\n"
+        "        self.mode, self.config_path = prompt_mode, config_path\n"
         "    def extract(self, samples, *, batch_size):\n"
         "        n = len(samples)\n"
         "        val = [0.0, 1.0] if self.mode == 'keypoints' else [1.0, 0.0]\n"
         "        if self.mode == 'keypoints':\n"
         "            assert all('keypoints_xyc' in s for s in samples)\n"
+        "            if self.config_path.name == 'mismatch.yaml':\n"
+        "                raise KPRPromptChannelMismatch(8, 3)\n"
         "        emb = torch.tensor(val, dtype=torch.float32).view(1, 1, 2).repeat(n, 3, 1)\n"
         "        vis = torch.ones((n, 3), dtype=torch.float32)\n"
         "        return emb, vis\n",
@@ -1043,6 +1053,20 @@ def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
     # First frame had valid keypoints -> [0, 1]; second had None -> reused none [1, 0]
     assert np.allclose(rep_kp["t1"].frame_embeddings[0, 0, :], [0.0, 1.0])
     assert np.allclose(rep_kp["t1"].frame_embeddings[1, 0, :], [1.0, 0.0])
+    assert ext.prompt_diagnostics["status"] == "completed"
+    assert ext.prompt_diagnostics["prompted_frames"] == 1
+
+    ext.config_path = tmp_path / "mismatch.yaml"
+    fallback, unavailable = ext.extract_both_modes([track])
+    assert unavailable is None
+    assert np.array_equal(fallback["t1"].frame_embeddings, rep_none["t1"].frame_embeddings)
+    assert ext.prompt_diagnostics == dict(status="incompatible_channels", unprompted_frames=2,
+                                          keypoint_frames=1, prompted_frames=0,
+                                          generated_channels=8, expected_channels=3)
+
+    no_keypoints = Tracklet("t2", "M01", "M01_002", 1, [obs_no_kp], is_target_scorer=True)
+    assert ext.extract_both_modes([no_keypoints])[1] is None
+    assert ext.prompt_diagnostics["status"] == "no_valid_keypoints"
 
     ext_bad = KPRSubprocessExtractor(
         kpr_python=Path(sys.executable),
@@ -1053,5 +1077,5 @@ def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
         expected_sha256="0" * 64,
     )
     ext_bad.repo_root = fake_repo
-    with pytest.raises( Exception ):
+    with pytest.raises(CalledProcessError):
         ext_bad.extract_both_modes([track])

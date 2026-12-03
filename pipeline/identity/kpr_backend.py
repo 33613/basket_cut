@@ -21,6 +21,18 @@ PROMPT_MODES = ("none", "keypoints")
 EXPLICIT_PROMPT_KEYS = frozenset({"keypoints_xyc", "kp_path", "prompt_masks"})
 
 
+class KPRPromptChannelMismatch(RuntimeError):
+    """The loaded checkpoint cannot consume the generated prompt masks."""
+
+    def __init__(self, actual_channels: int, expected_channels: int) -> None:
+        self.actual_channels = actual_channels
+        self.expected_channels = expected_channels
+        super().__init__(
+            f"KPR generated {actual_channels} prompt channels but the checkpoint expects "
+            f"{expected_channels}. Check prompt_preprocess and the checkpoint configuration."
+        )
+
+
 def has_explicit_prompt(sample: dict[str, Any]) -> bool:
     """Return whether a caller supplied a real prompt for this image.
 
@@ -197,13 +209,7 @@ class KPRBackend:
                         expected_channels is not None
                         and actual_channels != expected_channels
                     ):
-                        raise RuntimeError(
-                            "KPR prompt preprocessing is incompatible with the "
-                            "checkpoint: generated "
-                            f"{actual_channels} channels, model expects "
-                            f"{expected_channels}. Check prompt_preprocess and "
-                            "the checkpoint embedded configuration."
-                        )
+                        raise KPRPromptChannelMismatch(actual_channels, expected_channels)
 
                 # For ordinary image-only inference, deliberately omit
                 # prompt_masks.  The checkpoint-backed KPR model then creates

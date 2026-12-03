@@ -473,7 +473,7 @@ def gallery_with_kpr(baseline, extractor):
     rep_none, rep_kp = extractor.extract_both_modes(tracks)
     return (
         gallery_with_appearances(baseline, rep_none),
-        gallery_with_appearances(baseline, rep_kp),
+        gallery_with_appearances(baseline, rep_kp) if rep_kp is not None else None,
     )
 
 
@@ -601,6 +601,7 @@ def run_m01(args, events, out):
     )
     pipe.export_gallery_report(gallery, out / "gallery_report.json", scorer_clip_ids=by_id)
     variants = {}
+    kpr_prompt = None
     if args.compare_ocr_assistance:
         variants["ocr-assisted"] = build_ocr_assisted_gallery(gallery)
     if args.compare_ebqwen is not None:
@@ -628,9 +629,10 @@ def run_m01(args, events, out):
                 keypoint_conf_threshold=cfg.step1_clean.keypoint_conf_threshold,
                 device=args.device,
             )
-            variants["ebqwen-kpr"], variants["ebqwen-kpr-kp"] = gallery_with_kpr(
-                variants["ebqwen"], kpr_extractor,
-            )
+            variants["ebqwen-kpr"], prompted_gallery = gallery_with_kpr(variants["ebqwen"], kpr_extractor)
+            kpr_prompt = kpr_extractor.prompt_diagnostics
+            if prompted_gallery is not None:
+                variants["ebqwen-kpr-kp"] = prompted_gallery
     for name, variant in variants.items():
         pipe.export_gallery_report(variant, out / name / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
@@ -704,6 +706,8 @@ def run_m01(args, events, out):
             variant_rows.get("ebqwen-osnet"),
             **extra,
         )
+    if kpr_prompt is not None:
+        summary["kpr_prompt"] = kpr_prompt
     atomic_json(out / "m01_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
