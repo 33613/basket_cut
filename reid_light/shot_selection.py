@@ -4,6 +4,78 @@ from collections import defaultdict
 from math import hypot
 from statistics import median
 
+FREE_THROW_LABEL = "basketball_free_throw"
+FIELD_SHOT_LABELS = ("basketball_2-point_shot", "basketball_3-point_shot")
+
+
+def free_throw_action_rows(tracks, actions, goal_time_s, window_start, fps, options):
+    """Keep observed, unpadded action samples where the free-throw class wins."""
+    observed = {(row.track_id, row.frame_idx) for row in tracks}
+    peaks = {label: {} for label in (FREE_THROW_LABEL, *FIELD_SHOT_LABELS)}
+    filtered = []
+    for row in actions:
+        tid, frame = row["track_id"], row["frame_idx"]
+        time = (window_start + frame) / fps
+        if ((tid, frame) not in observed or row.get("proposal_frame_offset", 0) != 0
+                or row.get("temporal_padding")
+                or not goal_time_s - options.max_lookback_s <= time <= goal_time_s - options.min_flight_s):
+            continue
+
+        scores = {}
+        for item in row.get("action_candidates", []) + row.get("selected_actions", []):
+            label = item["label"]
+            if label in peaks:
+                scores[label] = max(scores.get(label, 0.), float(item["score"]))
+        for label, score in scores.items():
+            current = peaks[label].get(tid)
+            if current is None or score > current["score"]:
+                peaks[label][tid] = dict(track_id=tid, score=score, source_frame=window_start + frame)
+        free_throw = scores.get(FREE_THROW_LABEL, 0.)
+        field_shot = max(scores.get(label, 0.) for label in FIELD_SHOT_LABELS)
+        if free_throw >= options.score_threshold and free_throw - field_shot >= .05 - 1e-9:
+            filtered.append(dict(row, action_candidates=[dict(label=FREE_THROW_LABEL, score=free_throw)],
+                                 selected_actions=[]))
+
+    ranked_peaks = {label: sorted(values.values(), key=lambda p: (-p["score"], p["track_id"]))
+                    for label, values in peaks.items()}
+    return filtered, ranked_peaks
+
+
+def rank_free_throw_candidates(link, action_candidates, *, action_weight, min_margin):
+    """Fuse supported free-throw actions with time-aligned ball evidence."""
+    if not action_candidates:
+        return [], "no_supported_free_throw_action"
+
+    actions = {c["track_id"]: c for c in action_candidates}
+    balls = {c["track_id"]: c for c in link.get("candidates", []) if "ball_score" in (c.get("ball_evidence") or {})}
+    ranked = []
+    for tid in sorted(actions.keys() | balls.keys()):
+        action, ball = actions.get(tid), balls.get(tid)
+        if action and ball and abs(action["peak_source_time_s"] - ball["peak_source_time_s"]) > .50:
+            # Separate episodes cannot corroborate one another, even for the same track.
+            if action_weight * action["score"] > (1 - action_weight) * ball["ball_evidence"]["ball_score"]:
+                ball = None
+            else:
+                action = None
+        action_score = action["score"] if action else 0.
+        ball_score = ball["ball_evidence"]["ball_score"] if ball else 0.
+        item = dict(ball or action, score=action_weight * action_score + (1 - action_weight) * ball_score,
+                    free_throw_action_score=action_score, free_throw_ball_score=ball_score)
+        if action:
+            item.update(action_label=FREE_THROW_LABEL, peak_score=action["peak_score"],
+                        free_throw_support=action["support_count"])
+        if ball:
+            item["ball_evidence"] = dict(ball["ball_evidence"], free_throw_action_score=action_score)
+        ranked.append(item)
+
+    ranked.sort(key=lambda c: (-c["score"], c["track_id"]))
+    if not ranked[0]["free_throw_action_score"]:
+        return ranked, "ball_evidence_retained"
+    if len(ranked) > 1 and ranked[0]["score"] - ranked[1]["score"] < min_margin - 1e-9:
+        return ranked, "ambiguous_free_throw_scores"
+    return ranked, "supported_free_throw_action"
+
+
 def stronger_earlier_control(link):
     """Find a stronger removed candidate on the selected ball path using cached evidence alone."""
     original = link["shooter_track_id"]

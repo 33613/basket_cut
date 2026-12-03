@@ -98,6 +98,53 @@ def test_rim_reanchor_requires_a_unique_observed_downward_crossing():
     assert infer_rim_crossing(rows() + rows(start=6., tid=2)) is None
 
 
+def test_free_throw_action_filter_preserves_cached_rows_and_excludes_weak_or_invalid_samples():
+    from types import SimpleNamespace
+
+    from reid_light.shot_selection import FIELD_SHOT_LABELS, FREE_THROW_LABEL, free_throw_action_rows
+
+    def sample(frame, free_throw, field_shot, **extra):
+        return dict(track_id=3, frame_idx=frame, action_candidates=[
+            dict(label=FREE_THROW_LABEL, score=free_throw), dict(label=FIELD_SHOT_LABELS[0], score=field_shot),
+        ], **extra)
+
+    actions = [sample(73, .7, .3), sample(77, .65, .20), sample(80, .36, .70),
+               sample(84, .99, 0., temporal_padding=True), sample(86, .98, 0., proposal_frame_offset=1),
+               sample(99, .97, 0.), sample(85, .96, 0.)]
+    tracks = [SimpleNamespace(track_id=3, frame_idx=f) for f in (73, 77, 80, 84, 86, 99)]
+    options = SimpleNamespace(max_lookback_s=4., min_flight_s=.1, score_threshold=.35)
+    filtered, peaks = free_throw_action_rows(tracks, actions, 4., 100, 50., options)
+    assert [row["frame_idx"] for row in filtered] == [73, 77]
+    assert all(row["action_candidates"][0]["label"] == FREE_THROW_LABEL for row in filtered)
+    assert len(actions[0]["action_candidates"]) == 2
+    assert peaks[FREE_THROW_LABEL] == [dict(track_id=3, score=.7, source_frame=173)]
+    assert peaks[FIELD_SHOT_LABELS[0]][0]["source_frame"] == 180
+
+
+def test_weighted_free_throw_actions_can_override_ball_only_candidate_without_combining_separate_episodes():
+    from reid_light.shot_selection import rank_free_throw_candidates
+
+    link = dict(candidates=[dict(track_id=9, peak_source_time_s=5., ball_evidence=dict(ball_score=.85))])
+    ft = dict(track_id=4, peak_source_time_s=4.2, score=.85, peak_score=.88, support_count=2)
+    assert rank_free_throw_candidates(link, [], action_weight=.6, min_margin=.1)[1] == "no_supported_free_throw_action"
+    assert rank_free_throw_candidates(link, [ft], action_weight=.2, min_margin=.1)[1] == "ball_evidence_retained"
+    ranked, reason = rank_free_throw_candidates(link, [ft], action_weight=.6, min_margin=.1)
+    assert reason == "supported_free_throw_action" and ranked[0]["track_id"] == 4
+    assert ranked[0]["free_throw_ball_score"] == 0.
+    assert ranked[0]["peak_score"] == .88
+    assert link["candidates"][0]["track_id"] == 9
+
+    same_track_later = dict(link["candidates"][0], track_id=4)
+    ranked, _ = rank_free_throw_candidates(dict(candidates=[same_track_later]), [ft], action_weight=.6, min_margin=.1)
+    assert ranked[0]["free_throw_ball_score"] == 0.
+    same_track_aligned = dict(same_track_later, peak_source_time_s=4.3)
+    ranked, _ = rank_free_throw_candidates(dict(candidates=[same_track_aligned]), [ft], action_weight=.6, min_margin=.1)
+    assert ranked[0]["free_throw_ball_score"] == .85
+    assert rank_free_throw_candidates(link, [dict(ft, score=.65)], action_weight=.6, min_margin=.1)[1] == (
+        "ambiguous_free_throw_scores"
+    )
+
+
 def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
     from types import SimpleNamespace
 

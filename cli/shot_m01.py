@@ -539,7 +539,9 @@ def run_m01(args, events, out):
     if args.replayed_links:
         manifest = json.loads(args.replayed_links.read_text())
         replay_policy = manifest.get("selection_policy")
-        supported_replays = {"reanchored", "reanchored-release-flight", "reanchored-backward-ball"}
+        supported_replays = {
+            "reanchored", "reanchored-release-flight", "reanchored-backward-ball", "reanchored-free-throw-actions",
+        }
         if manifest.get("schema_version") != 1 or replay_policy not in supported_replays:
             raise ValueError("Expected a link manifest from cli.replay_m01_selection")
         replay = manifest["events"]
