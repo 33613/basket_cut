@@ -176,6 +176,63 @@ def _head_distance(box, x, y):
     return hypot(x - (left + right) / 2, y - (top + .05 * height)) / height
 
 
+def local_free_throw_ball_support(tracks, actions, ball_rows, rim_time, window_start, *, ball_threshold):
+    """Find repeated raw ball observations uniquely associated with the actor's head band."""
+    if rim_time is None or not actions:
+        return []
+    action_span = {c["track_id"]: c["action_interval_source_s"] for c in actions}
+    people = defaultdict(list)
+    for row in tracks:
+        if row.det_score >= .30:
+            people[row.frame_idx + window_start].append((row.track_id, row.bbox_xyxy))
+    observed = defaultdict(dict)
+    for row in ball_rows:
+        frame, time = row["source_frame_idx"], row["source_timestamp_s"]
+        if not .42 <= rim_time - time <= 1.50 or frame not in people:
+            continue
+        for ball in row.get("detections", []):
+            if ball["label"] != "ball" or ball["score"] < ball_threshold:
+                continue
+            x1, y1, x2, y2 = ball["bbox_xyxy"]
+            x, y = (x1 + x2) / 2, (y1 + y2) / 2
+            nearest = sorted((_head_distance(box, x, y), tid) for tid, box in people[frame])
+            distance, tid = nearest[0]
+            if distance > .38 or tid not in action_span:
+                continue
+            if len(nearest) > 1 and nearest[1][0] - distance < .08:
+                continue
+            start, end = action_span[tid]
+            if start - .35 <= time <= end + .35:
+                observed[tid][frame] = time
+
+    evidence = []
+    for tid in action_span:
+        runs = [[]]
+        for frame, time in sorted(observed[tid].items()):
+            if runs[-1] and time - runs[-1][-1][1] > .12 + 1e-9:
+                runs.append([])
+            runs[-1].append((frame, time))
+        eligible = [run for run in runs if len(run) >= 3 and run[-1][1] - run[0][1] >= .06 - 1e-9]
+        best = max(eligible, key=len, default=[])
+        evidence.append(dict(track_id=tid, local_ball_frames=sorted(observed[tid]),
+                             support_frames=[f for f, _ in best]))
+    return evidence
+
+
+def rank_locally_confirmed_free_throws(link, action_candidates, local_support, *, action_weight, min_margin):
+    """Preserve the strong five-tier nomination or rerank locally corroborated actions."""
+    chosen = link["shooter_track_id"]
+    if link.get("selection_basis") == "selected_target" and any(
+        c["track_id"] == chosen and c.get("ball_evidence") for c in link.get("candidates", [])
+    ):
+        return [], "protected_ball_selection"
+    supported = {item["track_id"] for item in local_support if item["support_frames"]}
+    eligible = [c for c in action_candidates if c["track_id"] in supported]
+    if not eligible:
+        return [], "no_local_ball_confirmation"
+    return rank_free_throw_candidates(link, eligible, action_weight=action_weight, min_margin=min_margin)
+
+
 def _foot_position(box):
     left, _, right, bottom = box
     return (left + right) / 2, bottom

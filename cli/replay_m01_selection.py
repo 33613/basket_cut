@@ -17,7 +17,9 @@ from reid_light.shot_selection import (
     FREE_THROW_LABEL,
     extend_ball_path_backward,
     free_throw_action_rows,
+    local_free_throw_ball_support,
     rank_free_throw_candidates,
+    rank_locally_confirmed_free_throws,
     rim_crossing_path,
     stationary_release_flight,
     stronger_earlier_control,
@@ -65,7 +67,7 @@ def replay_backward_ball(tracks, ball, crossing, window_start, source, original_
 
 
 def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_backward_ball=False,
-               free_throw_action_weight=None):
+               free_throw_action_weight=None, compare_free_throw_local_ball=False):
     # Use the exact upstream checkout that produced the cache, without importing GPU models.
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
@@ -82,6 +84,7 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
     release_handoff = {}
     backward_handoff = {}
     free_throw_handoff = {}
+    free_throw_local_handoff = {}
     for protocol_path in sorted((cache_dir / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         root = protocol_path.parent
         verify_cached_selector(root, upstream, revision)
@@ -169,6 +172,27 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                     free_throw_actions_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
                     reanchored_review_ids=[c["track_id"] for c in shifted.get("review_candidates", [])],
                 )
+                if compare_free_throw_local_ball:
+                    ball_options = json.loads((event_dir / "ball/summary.json").read_text())["options"]
+                    local_support = local_free_throw_ball_support(
+                        tracks, ft_candidates, ball, inferred, event["window_start_frame"],
+                        ball_threshold=ball_options["ball_threshold"],
+                    )
+                    local_ranked, local_reason = rank_locally_confirmed_free_throws(
+                        shifted, ft_candidates, local_support,
+                        action_weight=free_throw_action_weight, min_margin=options.min_margin,
+                    )
+                    alternative = shifted
+                    if local_reason == "supported_free_throw_action" and local_ranked[0]["track_id"] != shifted["shooter_track_id"]:
+                        span = track_segment(local_ranked[0], tracks, source["fps"], shifted_event, options)
+                        alternative = apply_release_flight(shifted, local_ranked[0], span, event["window_start_frame"],
+                                                           basis="locally_confirmed_free_throw_action")
+                    free_throw_local_handoff[clip] = dict(handoff[clip], link=alternative)
+                    predictions[clip].update(
+                        free_throw_local_ball=alternative["shooter_track_id"], free_throw_local_ball_reason=local_reason,
+                        free_throw_local_ball_support=local_support, free_throw_local_ball_candidates=local_ranked[:5],
+                        free_throw_local_ball_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
+                    )
             if compare_release_flight or compare_backward_ball:
                 ranked, reason = stationary_release_flight(
                     tracks, ball, crossing, event["window_start_frame"], source["fps"],
@@ -210,7 +234,7 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                     )
     if not predictions:
         raise ValueError("No saved Link Player events in the selected run")
-    return revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff
+    return revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff, free_throw_local_handoff
 
 
 def median_iou_sweep(clips, truth, strict_matches, predictions, variants):
@@ -255,6 +279,9 @@ def evaluate(predictions, evaluation_csv):
     compare_free_throw_actions = "free_throw_actions" in prediction_fields
     if compare_free_throw_actions:
         variants["free_throw_actions"] = "reanchored"
+    compare_free_throw_local_ball = "free_throw_local_ball" in prediction_fields
+    if compare_free_throw_local_ball:
+        variants["free_throw_local_ball"] = "reanchored"
     cohorts = {
         "all": scorable,
         "field_goals": [clip for clip in scorable if truth[clip]["action"] != "Free Throw"],
@@ -291,6 +318,14 @@ def evaluate(predictions, evaluation_csv):
                 used_weighted_free_throw_rule=[c for c in source_clips
                                               if predictions[c]["free_throw_actions_reason"] == "supported_free_throw_action"],
             )
+            if compare_free_throw_local_ball:
+                group["free_throw_local_ball"].update(
+                    protected_ball_selections=[c for c in source_clips
+                                               if predictions[c]["free_throw_local_ball_reason"] == "protected_ball_selection"],
+                    clips_with_local_ball_support=[c for c in source_clips if any(
+                        item["support_frames"] for item in predictions[c]["free_throw_local_ball_support"]
+                    )],
+                )
             if name == "free_throws":
                 group["free_throw_action_diagnostics"] = {
                     c: free_throw_case_diagnostics(predictions[c], matched.get(c, set())) for c in source_clips
@@ -326,7 +361,7 @@ def free_throw_case_diagnostics(prediction, matched):
     peaks = prediction["slowfast_shot_class_peaks"]
     candidates = prediction["free_throw_action_candidates"]
     weighted = prediction["free_throw_weighted_candidates"]
-    return dict(
+    result = dict(
         matched_track_ids=sorted(matched), baseline_track=prediction["reanchored"],
         selected_track=prediction["free_throw_actions"], reason=prediction["free_throw_actions_reason"],
         strongest_by_class={label: rows[0] if rows else None for label, rows in peaks.items()},
@@ -335,6 +370,14 @@ def free_throw_case_diagnostics(prediction, matched):
         weighted_top=[dict(track_id=c["track_id"], score=c["score"], action=c["free_throw_action_score"],
                            ball=c["free_throw_ball_score"]) for c in weighted[:2]],
     )
+    if "free_throw_local_ball" in prediction:
+        support = prediction["free_throw_local_ball_support"]
+        result["local_ball"] = dict(
+            selected_track=prediction["free_throw_local_ball"], reason=prediction["free_throw_local_ball_reason"],
+            confirmed_tracks=[item["track_id"] for item in support if item["support_frames"]],
+            matching_track_support=[item for item in support if item["track_id"] in matched],
+        )
+    return result
 
 
 def main():
@@ -350,6 +393,8 @@ def main():
                         help="Compare rim-seeded backward association of cached RF-DETR detections")
     parser.add_argument("--compare-free-throw-actions", action="store_true",
                         help="Compare class-specific SlowFast action weighting on machine-detected free throws")
+    parser.add_argument("--compare-free-throw-local-ball", action="store_true",
+                        help="Also require repeated actor-local RF-DETR ball detections and preserve strong ball selections")
     parser.add_argument("--free-throw-action-weight", default=.60, type=float,
                         help="SlowFast weight for the free-throw comparison, with the remainder for the ball score")
     args = parser.parse_args()
@@ -360,10 +405,11 @@ def main():
     if out.is_relative_to(cache):
         parser.error("Replay reports must be outside the frozen Link Player run")
 
-    ft_weight = args.free_throw_action_weight if args.compare_free_throw_actions else None
-    revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff = run_replay(
+    ft_weight = args.free_throw_action_weight if args.compare_free_throw_actions or args.compare_free_throw_local_ball else None
+    revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff, free_throw_local_handoff = run_replay(
         cache, args.upstream_repo.resolve(), compare_release_flight=args.compare_release_flight,
         compare_backward_ball=args.compare_backward_ball, free_throw_action_weight=ft_weight,
+        compare_free_throw_local_ball=args.compare_free_throw_local_ball,
     )
     from pipeline.media import atomic_json
 
@@ -381,6 +427,11 @@ def main():
         atomic_json(out / "free_throw_action_links.json", dict(schema_version=1, selection_policy="reanchored-free-throw-actions",
                                                                upstream_commit=revision, free_throw_action_weight=ft_weight,
                                                                events=free_throw_handoff))
+    if free_throw_local_handoff:
+        atomic_json(out / "free_throw_local_ball_links.json", dict(
+            schema_version=1, selection_policy="reanchored-free-throw-local-ball", upstream_commit=revision,
+            free_throw_action_weight=ft_weight, events=free_throw_local_handoff,
+        ))
     # Evaluation labels are read after all variants' nominations have been saved.
     audit = cache / "m01_audit.csv"
     if args.data_dir is not None:

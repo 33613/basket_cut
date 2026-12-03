@@ -145,6 +145,41 @@ def test_weighted_free_throw_actions_can_override_ball_only_candidate_without_co
     )
 
 
+def test_free_throw_local_ball_requires_distinct_observations_and_protects_strong_selection():
+    from types import SimpleNamespace
+
+    from reid_light.shot_selection import local_free_throw_ball_support, rank_locally_confirmed_free_throws
+
+    fps, window_start = 50, 100
+    actor = dict(track_id=4, score=.70, peak_score=.75, peak_source_time_s=4.78,
+                 support_count=2, action_interval_source_s=[4.70, 4.84])
+    distractor = dict(actor, track_id=9, score=.98)
+    frames = (235, 237, 239)
+    tracks = [SimpleNamespace(track_id=tid, frame_idx=f-window_start, det_score=.9, bbox_xyxy=box)
+              for f in frames for tid, box in ((4, (80, 200, 120, 300)), (9, (180, 200, 220, 300)))]
+    ball = dict(label="ball", score=.8, bbox_xyxy=[97, 202, 103, 208])
+    rows = [dict(source_frame_idx=f, source_timestamp_s=f/fps, detections=[ball, ball]) for f in frames]
+    actions = [distractor, actor]
+    support = local_free_throw_ball_support(tracks, actions, rows, 5.8, window_start, ball_threshold=.15)
+    assert support[0]["support_frames"] == []
+    assert support[1]["support_frames"] == list(frames)
+    weak_link = dict(shooter_track_id=9, selection_basis="action_reference", candidates=[])
+    ranked, reason = rank_locally_confirmed_free_throws(weak_link, actions, support, action_weight=.6, min_margin=.1)
+    assert reason == "supported_free_throw_action" and ranked[0]["track_id"] == 4
+
+    strong_link = dict(weak_link, selection_basis="selected_target",
+                       candidates=[dict(track_id=9, ball_evidence=dict(ball_score=.9))])
+    assert rank_locally_confirmed_free_throws(strong_link, actions, support, action_weight=.6, min_margin=.1) == (
+        [], "protected_ball_selection",
+    )
+    ambiguous_tracks = tracks + [SimpleNamespace(track_id=2, frame_idx=f-window_start, det_score=.9,
+                                                 bbox_xyxy=(81, 200, 121, 300)) for f in frames]
+    ambiguous = local_free_throw_ball_support(ambiguous_tracks, actions, rows, 5.8, window_start, ball_threshold=.15)
+    assert all(not item["support_frames"] for item in ambiguous)
+    isolated = local_free_throw_ball_support(tracks, actions, rows[:1], 5.8, window_start, ball_threshold=.15)
+    assert isolated[1]["local_ball_frames"] == [235] and isolated[1]["support_frames"] == []
+
+
 def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
     from types import SimpleNamespace
 
