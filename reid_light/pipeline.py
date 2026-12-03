@@ -97,11 +97,13 @@ class LightHighlightIdentityPipeline:
         allowed_match_colors: Iterable[str] | None = None,
         roster_by_team: dict[int, Iterable[str]] | None = None,
         verified_identities: dict[str, tuple[str, str]] | None = None,
+        scorers_only: bool = False,
     ) -> MatchIdentityGallery:
         """Run Steps 1–5, optionally with manually verified (team color, jersey) tracks."""
         verified = verified_identities or {}
         if verified and not set(verified).issubset(
-            {track.track_uid for clips in raw_tracklets_by_clip.values() for track in clips}
+            {track.track_uid for clips in raw_tracklets_by_clip.values() for track in clips
+             if not scorers_only or track.is_target_scorer}
         ):
             raise ValueError("A verified identity refers to a missing tracklet")
         all_clean_tracklets: list[Tracklet] = []
@@ -115,7 +117,13 @@ class LightHighlightIdentityPipeline:
         # Step 1: Per-clip overlap calculation, quality/pose torso extraction, and ID-switch splitting
         for _, clip_tracks in sorted(raw_tracklets_by_clip.items()):
             clip_list = list(clip_tracks)
+            if scorers_only and not any(t.is_target_scorer for t in clip_list):
+                continue
             self.cleaner.annotate_clip_overlaps(clip_list)
+            context = []
+            if scorers_only:
+                context = [t for t in clip_list if not t.is_target_scorer]
+                clip_list = [t for t in clip_list if t.is_target_scorer]
             self.cleaner.populate_quality_and_torso(
                 clip_list, already_cropped_torso=already_cropped_torso
             )
@@ -130,15 +138,18 @@ class LightHighlightIdentityPipeline:
                     split_tracks.append(t)
                 else:
                     split_tracks.extend(self.cleaner.split_on_id_switch(t))
+            if scorers_only:
+                split_tracks = [t for t in split_tracks if t.is_target_scorer]
 
             # Recompute cannot-link pairs on split sub-tracklets
             clip_cl = self.cleaner.annotate_clip_overlaps(split_tracks)
             global_cannot_link.update(clip_cl)
-            dimensions = {(t.metadata.get("frame_width"), t.metadata.get("frame_height")) for t in split_tracks}
+            role_tracks = split_tracks + context
+            dimensions = {(t.metadata.get("frame_width"), t.metadata.get("frame_height")) for t in role_tracks}
             if role_weights is not None and len(dimensions) == 1:
                 width, height = next(iter(dimensions))
                 if width and height:
-                    annotate_role_context(split_tracks, (width, height), role_weights)
+                    annotate_role_context(role_tracks, (width, height), role_weights)
             all_clean_tracklets.extend(split_tracks)
 
         # Step 2: Match-level team clustering

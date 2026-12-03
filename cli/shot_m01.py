@@ -1,0 +1,368 @@
+"""Evaluate Link Player shooter selections with scorer-only Shot ReID on M01."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+from dataclasses import replace
+import errno
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+
+from cli.shot_reid import configure_local_models
+from pipeline.media import atomic_json, sha256_file
+from reid_light.config import load_config
+from reid_light.eval.m01_gallery import _tube_overlap, load_m01_events
+from reid_light.pipeline import LightHighlightIdentityPipeline
+from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
+
+
+def read_inputs(clips_dir, goal_hint):
+    """Build inputs solely from video files and the nominal offset of the cut."""
+    clips = {}
+    for video in sorted(clips_dir.glob("*.mp4")):
+        match = re.fullmatch(r"(M01_\d{3})(?:_.*)?", video.stem)
+        if not match:
+            continue
+        clip = match[1]
+        if clip in clips:
+            raise ValueError(f"Multiple videos for {clip}")
+        clips[clip] = dict(event_id=clip, path=video, goal_time_s=goal_hint)
+    expected = {f"M01_{i:03d}" for i in range(1, 75)}
+    if clips.keys() != expected:
+        raise ValueError(f"Expected M01_001–M01_074; missing {sorted(expected - clips.keys())}, "
+                         f"unexpected {sorted(clips.keys() - expected)}")
+    return list(clips.values())
+
+
+def run_link_player(args, events, run_dir):
+    """Run the chosen checkout unchanged and cache completed groups of evidence."""
+    from shutil import copyfile
+
+    upstream = args.upstream_repo.resolve()
+    environment_root = args.env_root.resolve()
+    env_file = upstream / ".env"
+    # Resolve paths in the upstream checkout, as its normal launcher does.
+    probe = """
+import json
+import os
+import sys
+from pathlib import Path
+from cli.serve_web import load_environment
+from contracts.execution import ExecutionSettings
+overrides = {k: v for k, v in os.environ.items() if k.startswith("BASKET_")}
+if Path(".env").is_file():
+    load_environment(Path(".env"))
+os.environ.update(overrides)
+for component in ("motip", "action", "ball"):
+    key = f"BASKET_{component.upper()}_PYTHON"
+    if not Path(os.environ.get(key, "")).is_file():
+        os.environ[key] = str(Path(sys.argv[1]) / component / "bin/python")
+settings = ExecutionSettings()
+print(json.dumps(dict(motip=str(settings.motip_checkpoint), action=str(settings.action_checkpoint),
+                      ball=os.environ.get("BASKET_BALL_CHECKPOINT"),
+                      env={k: os.environ[k] for k in ("BASKET_MOTIP_PYTHON", "BASKET_ACTION_PYTHON",
+                                                      "BASKET_BALL_PYTHON")})))
+"""
+    settings = json.loads(subprocess.check_output(
+        [args.python, "-c", probe, str(environment_root)], cwd=upstream, text=True,
+    ))
+    if args.ball_checkpoint:
+        settings["ball"] = str(args.ball_checkpoint.resolve())
+    for key, filename in (
+        ("motip", "r50_deformable_detr_motip_sportsmot.pth"),
+        ("action", "slowfast_multisports.pth"),
+        ("ball", "rf-detr-basketball.pth"),
+    ):
+        configured = settings[key]
+        if configured and Path(configured).is_file():
+            continue
+        candidates = set()
+        for directory, dirs, files in os.walk(environment_root.parent):
+            dirs[:] = [d for d in dirs if d not in {"env", "envs", "cache", "outputs", "data"}
+                       and not d.startswith(".")]
+            if filename in files:
+                candidates.add(str((Path(directory) / filename).resolve()))
+        if len(candidates) != 1:
+            flag = "--ball-checkpoint" if key == "ball" else f"BASKET_{key.upper()}_CHECKPOINT"
+            raise ValueError(f"Set {flag} to the original weight file; found {sorted(candidates)}")
+        settings[key] = candidates.pop()
+    model_env = dict(settings["env"], BASKET_MOTIP_CHECKPOINT=settings["motip"],
+                     BASKET_ACTION_CHECKPOINT=settings["action"])
+    env = dict(os.environ, **model_env)
+    git = ["git", "-C", str(upstream)]
+    revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    selector = {str(p.relative_to(upstream)): sha256_file(p)
+                for p in sorted((upstream / "pipeline/player_link").glob("*.py"))}
+    for name in ("cli/link_player.py", "workflows/link_player.py"):
+        selector[name] = sha256_file(upstream / name)
+    key = dict(repository=str(upstream), commit=revision, selector=selector,
+               settings=settings,
+               weights={k: sha256_file(Path(settings[k])) for k in ("motip", "action", "ball")},
+               env_file=sha256_file(env_file) if env_file.is_file() else None)
+    print(f"Link Player {upstream} @ {revision}", flush=True)
+    cache = run_dir / "link"
+    cache.mkdir(exist_ok=True)
+    for index in range(0, len(events), args.batch_size):
+        group = events[index:index + args.batch_size]
+        labels = [
+            dict(event_id=e["event_id"], filename=f"{e['event_id']}.mp4", goal_time_s=e["goal_time_s"],
+                 annotation_source="nominal_clip_offset")
+            for e in group
+        ]
+        provenance = dict(key, labels=labels,
+                          videos={e["event_id"]: sha256_file(e["path"]) for e in group})
+        handoff = cache / f"{index + 1:03d}-{index + len(group):03d}"
+        if handoff.exists():
+            if json.loads((handoff / "cache_key.json").read_text()) != provenance:
+                raise ValueError(f"Upstream inputs changed for {handoff}; choose a new output directory")
+            yield handoff
+            continue
+
+        with TemporaryDirectory(prefix="working-", dir=cache) as task:
+            work = Path(task)
+            videos_dir = work / "videos"
+            videos_dir.mkdir()
+            for event, row in zip(group, labels):
+                target = videos_dir / row["filename"]
+                try:
+                    os.link(event["path"].resolve(), target)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    copyfile(event["path"], target)
+            labels_path = work / "goals.csv"
+            with labels_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=(
+                    "event_id", "video_id", "filename", "goal_time_s", "annotation_source",
+                ))
+                writer.writeheader()
+                for row in labels:
+                    writer.writerow(dict(row, video_id=row["event_id"]))
+            result = work / "run"
+            cmd = [args.python, "-u", "-m", "cli.link_player", "--output-dir", str(result)]
+            # Worker processes inherit the same environment, including settings loaded by the CLI.
+            config_args = ["--env-file", str(env_file)] if env_file.is_file() else []
+            # The effective settings printed in the provenance also apply to stage workers.
+            if config_args:
+                config = work / "effective.env"
+                config.write_text(env_file.read_text() + "\n" + "".join(
+                    f"{k}={json.dumps(v)}\n" for k, v in model_env.items()), encoding="utf-8")
+                config_args = ["--env-file", str(config)]
+            subprocess.run(cmd + config_args + [
+                "--stage", "prepare", "--match-id", "M01", "--input-dir", str(videos_dir),
+                "--annotations", str(labels_path), "--ball-python", model_env["BASKET_BALL_PYTHON"],
+                "--ball-checkpoint", settings["ball"],
+            ], cwd=upstream, env=env, check=True)
+            for stage in ("track", "action", "ball", "link"):
+                subprocess.run(cmd + config_args + ["--stage", stage], cwd=upstream, env=env, check=True)
+            retained = work / "retained"
+            retained.mkdir()
+            copyfile(result / "protocol.json", retained / "protocol.json")
+            for row in labels:
+                clip = row["event_id"]
+                for name in ("tracks.jsonl", "video_meta.json", "link.json", "actions.jsonl",
+                             "window.json", "ball/ball.jsonl", "ball/summary.json"):
+                    destination = retained / "events" / clip / name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    copyfile(result / "events" / clip / name, destination)
+            atomic_json(retained / "cache_key.json", provenance)
+            retained.rename(handoff)
+        yield handoff
+
+
+def load_link_event(run_dir, timeline, source_meta, event, dest):
+    """Translate original Link Player window tracks to the M01 source frame clock."""
+    clip = event["event_id"]
+    directory = run_dir / "events" / clip
+    link = json.loads((directory / "link.json").read_text())
+    tid = link["shooter_track_id"]
+    if tid is not None and (type(tid) is not int or tid < 0):
+        raise ValueError(f"{clip}: invalid shooter track ID {tid!r}")
+    window_start = timeline["window_start_frame"]
+    window_end = timeline["window_end_frame_exclusive"]
+    fps = float(source_meta["fps"])
+    with (directory / "tracks.jsonl").open() as source, dest.open("w") as target:
+        for line in source:
+            row = json.loads(line)
+            frame = row["frame_idx"] + window_start
+            if not window_start <= frame < window_end <= int(source_meta["frame_count"]):
+                raise ValueError(f"{clip}: invalid source frame mapping")
+            row.update(video_id=clip, frame_idx=frame, timestamp_s=frame / fps)
+            target.write(json.dumps(row) + "\n")
+
+    extent = link.get("trajectory") or {}
+    begin = extent.get("source_start_frame", window_start)
+    end = extent.get("source_end_frame_inclusive", window_end - 1)
+    if not window_start <= begin <= end < window_end:
+        raise ValueError(f"{clip}: invalid shooter segment {begin}–{end}")
+    candidate = next((c for c in link.get("candidates", []) if c["track_id"] == tid), {})
+    peak = candidate.get("peak_source_time_s")
+    anchor = min(end, max(begin, round(peak * fps))) if peak is not None else (begin + end) // 2
+    tracks = load_motip_tracks_jsonl(
+        dest, match_id="M01", clip_id=clip, scorer_track_id=tid, event_frame_idx=anchor,
+        video_path=event["path"] if tid is not None else None,
+        crop_track_ids=frozenset({tid}),
+    )
+    # Keep full MOTIP box context for overlap and independent tracking evaluation.
+    scoped = [replace(t, observations=[o for o in t.observations if begin <= o.frame_idx <= end])
+              if t.is_target_scorer else t for t in tracks]
+    if any(not t.observations for t in scoped if t.is_target_scorer):
+        raise ValueError(f"{clip}: no MOTIP observations for the nominated shooter segment")
+    return link, tracks, scoped
+
+
+def score_clip(event, link, raw_tracks, gallery):
+    clip = event["event_id"]
+
+    def overlap(track):
+        iou, frames = _tube_overlap(track, event)
+        return iou, frames, iou is not None and iou >= .5 and frames >= 3
+
+    matches = [(t.raw_track_id, overlap(t)) for t in raw_tracks]
+    best = max((m for m in matches if m[1][2]), key=lambda m: (m[1][1], m[1][0]), default=None)
+    selected = next((t for t in gallery.tracklets.values()
+                     if t.clip_id == clip and t.is_target_scorer), None)
+    raw_selected = next((m[1] for m in matches if m[0] == link["shooter_track_id"]), None)
+    segment = overlap(selected) if selected is not None else (None, 0, False)
+    decision = gallery.decisions.get(selected.track_uid) if selected is not None else None
+    profile = gallery.profiles.get(decision.player_id) if decision else None
+    expected = (event["team_color"], event["jersey_number"])
+    predicted = (profile.color_name, profile.jersey_number) if profile else None
+    return dict(
+        clip=clip, action=event["action_label"], goal_frame=int(event["goal_frame"]),
+        nominal_goal_time_s=event["nominal_goal_time_s"],
+        gt_player_id=event["player_id"], expected=" #".join(expected),
+        gt_motip_track=best[0] if best else None, motip_found=best is not None,
+        link_status=link["status"], link_method=link.get("attribution_method"),
+        selection_basis=link.get("selection_basis"),
+        link_diagnostics=json.dumps(link.get("diagnostics", []), ensure_ascii=False),
+        link_track=link["shooter_track_id"], link_track_correct=bool(raw_selected and raw_selected[2]),
+        reid_track=selected.track_uid if selected else None, reid_segment_iou=segment[0],
+        reid_segment_matched_frames=segment[1], reid_segment_correct=segment[2],
+        reid_status=decision.status if decision else None,
+        reid_reason=decision.reason if decision else None,
+        predicted=" #".join(predicted) if predicted else None,
+        identity_assigned=predicted is not None, end_to_end_correct=segment[2] and predicted == expected,
+    )
+
+
+def summarize(rows):
+    correct = sum(r["end_to_end_correct"] for r in rows)
+    segments = sum(r["reid_segment_correct"] for r in rows)
+    assigned = sum(r["identity_assigned"] for r in rows)
+    assigned_on_correct_segment = sum(r["identity_assigned"] and r["reid_segment_correct"] for r in rows)
+    return dict(
+        goals=len(rows), motip_found=sum(r["motip_found"] for r in rows),
+        link_nominated=sum(r["link_track"] is not None for r in rows),
+        link_track_correct=sum(r["link_track_correct"] for r in rows),
+        reid_segment_correct=segments, identity_assigned=assigned, end_to_end_correct=correct,
+        end_to_end_accuracy=correct / len(rows) if rows else None,
+        identity_accuracy_given_correct_segment=correct / segments if segments else None,
+        identity_precision_given_correct_segment_and_assignment=(
+            correct / assigned_on_correct_segment if assigned_on_correct_segment else None
+        ),
+        end_to_end_precision_given_assignment=correct / assigned if assigned else None,
+        link_methods=dict(Counter(r["link_method"] or "unspecified" for r in rows)),
+    )
+
+
+def run_m01(args, events, out):
+    by_id = {e["event_id"]: e for e in events}
+    cfg = load_config()
+    configure_local_models(cfg, args.model_dir, None)
+    found = {}
+    with TemporaryDirectory(prefix="shot-input-", dir=out) as scratch:
+        for root in run_link_player(args, events, out):
+            protocol = json.loads((root / "protocol.json").read_text())
+            for timeline in protocol["events"]:
+                clip = timeline["event_id"]
+                if clip not in by_id:
+                    continue
+                if clip in found:
+                    raise ValueError(f"Duplicate Link Player event: {clip}")
+                event = by_id[clip]
+                source = protocol["sources"][timeline["video_id"]]
+                if source["sha256"] != sha256_file(event["path"]):
+                    raise ValueError(f"{clip}: Link Player source differs from the M01 video")
+                found[clip] = load_link_event(root, timeline, source, event, Path(scratch) / f"{clip}.jsonl")
+    if found.keys() != by_id.keys():
+        raise ValueError("Missing Link Player events: " + ", ".join(sorted(by_id.keys() - found.keys())))
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    pipe = LightHighlightIdentityPipeline(cfg, device=args.device)
+    gallery = pipe.process_match_tracklets(
+        "M01", {k: v[2] for k, v in found.items()}, scorers_only=True,
+    )
+    pipe.export_gallery_report(gallery, out / "gallery_report.json", scorer_clip_ids=by_id)
+
+    # Open evaluation labels only after the predictions have been written.
+    data = args.data_dir.resolve()
+    truth = load_m01_events(data / "trajectories/final/M01", data / "clips/M01", include_free_throws=True)
+    if len({e["event_id"] for e in truth}) != len(truth):
+        raise ValueError("M01 annotations contain repeated event IDs")
+    labels = {e["event_id"]: e for e in truth}
+    rows = []
+    for clip, entry in by_id.items():
+        event = labels[clip]
+        if event["path"] != entry["path"]:
+            raise ValueError(f"{clip}: the evaluation filename differs from the input file")
+        evaluation_event = dict(event, nominal_goal_time_s=entry["goal_time_s"])
+        rows.append(score_clip(evaluation_event, *found[clip][:2], gallery))
+    with (out / "m01_scores.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    summary = {
+        "all": summarize(rows),
+        "field_goals": summarize([r for r in rows if r["action"] != "Free Throw"]),
+        "free_throws": summarize([r for r in rows if r["action"] == "Free Throw"]),
+    }
+    atomic_json(out / "m01_summary.json", summary)
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+
+
+def main():
+    import sys
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", required=True, type=Path)
+    parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--upstream-repo", required=True, type=Path)
+    parser.add_argument("--goal-hint", type=float, default=6.0,
+                        help="Nominal cut offset in seconds, independent of the evaluation annotations")
+    parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
+    parser.add_argument("--ball-checkpoint", type=Path)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--batch-size", type=int, default=6)
+    args = parser.parse_args()
+    args.python = sys.executable
+    if args.batch_size < 1 or args.limit is not None and args.limit < 1:
+        parser.error("--batch-size and --limit must be positive")
+    if not math.isfinite(args.goal_hint) or args.goal_hint <= 0:
+        parser.error("--goal-hint must be finite and positive")
+
+    data = args.data_dir.resolve()
+    events = read_inputs(data / "clips/M01", args.goal_hint)
+    out = args.output_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / ".run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error(f"An M01 run is already writing to {out}")
+        run_m01(args, events[:args.limit], out)
+
+
+if __name__ == "__main__":
+    main()

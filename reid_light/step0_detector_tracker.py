@@ -379,6 +379,7 @@ def load_motip_tracks_jsonl(
     event_frame_idx: int | None = None,
     video_meta_path: str | Path | None = None,
     scorer_track_id: int | None = None,
+    crop_track_ids: frozenset[int] | None = None,
 ) -> list[Tracklet]:
     """Import ``tracks.jsonl`` produced by the main ``basket_cut`` MOTIP pipeline."""
     tracks_path = Path(tracks_jsonl)
@@ -420,7 +421,8 @@ def load_motip_tracks_jsonl(
                 role=str(row.get("role", "player")),
             )
             by_tid[tid].append(obs)
-            by_frame[fidx].append(obs)
+            if crop_track_ids is None or tid in crop_track_ids:
+                by_frame[fidx].append(obs)
 
     if len(video_ids) > 1 or (meta.get("video_id") and video_ids and video_ids != {meta["video_id"]}):
         raise ValueError(f"{tracks_path}: track video IDs do not match the video metadata")
