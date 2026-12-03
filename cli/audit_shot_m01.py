@@ -73,6 +73,9 @@ def audit_selection(event, link, tracks):
         gt_scorable=scorable, gt_visible_frames_near_goal=len(visible),
         tracking_reason=tracking_reason, selection_reason=selection_reason,
         strict_matching_raw_track_ids=sorted(qualified),
+        supported_raw_track_median_ious=json.dumps({
+            tid: iou for tid, (good, iou, _) in sorted(per_track.items()) if good >= 3
+        }),
         best_effort_raw_track=best, best_effort_supported_frames=best_good,
         best_effort_median_iou=best_iou, best_effort_shared_frames=best_shared,
         frames_supported_by_any_track=len(any_supported_frames),
@@ -86,10 +89,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--output-dir", type=Path, help="Write the audit separately from the saved run")
     args = parser.parse_args()
 
     data = args.data_dir
     root = args.run_dir
+    out = args.output_dir or root
     with (root / "m01_scores.csv").open(encoding="utf-8-sig", newline="") as f:
         scores = {r["clip"]: r for r in csv.DictReader(f)}
     events = load_m01_events(data / "trajectories/final/M01", data / "clips/M01", include_free_throws=True)
@@ -134,7 +139,8 @@ def main():
         raise ValueError(f"Missing cached events: {sorted(scores.keys() - audited.keys())}")
 
     rows = list(audited.values())
-    with (root / "m01_audit.csv").open("w", encoding="utf-8-sig", newline="") as f:
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "m01_audit.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
@@ -149,7 +155,7 @@ def main():
             for k, v in sorted(groups.items())
         ],
     )
-    atomic_json(root / "m01_audit_summary.json", summary)
+    atomic_json(out / "m01_audit_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

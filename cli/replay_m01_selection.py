@@ -12,7 +12,20 @@ from statistics import mean
 import subprocess
 import sys
 
-from reid_light.shot_selection import infer_rim_crossing, stronger_earlier_control
+from reid_light.shot_selection import rim_crossing_path, stationary_release_flight, stronger_earlier_control
+
+
+def apply_release_flight(link, candidate, trajectory, window_start):
+    tid = candidate["track_id"]
+    proposal = dict(candidate, track_uid=f"{link['event_id']}:T{tid:04d}",
+                    peak_source_frame=window_start + candidate["peak_frame"], trajectory=trajectory,
+                    basis="stationary_release_flight", verified=False)
+    candidates = [c for c in link.get("candidates", []) if c["track_id"] != tid]
+    review = [c for c in link.get("review_candidates", []) if c["track_id"] != tid]
+    return dict(link, shooter_track_id=tid, track_uid=proposal["track_uid"], status="candidate",
+                selection_basis="stationary_release_flight", trajectory=trajectory,
+                candidate_track_id=tid, candidate_basis=proposal["basis"], candidate_trajectory=trajectory,
+                candidates=[proposal, *candidates[:4]], review_candidates=[proposal, *review[:4]])
 
 
 def verify_cached_selector(cache, upstream, revision):
@@ -25,19 +38,21 @@ def verify_cached_selector(cache, upstream, revision):
             raise ValueError(f"{filename}: checkout differs from the selector used by the cache")
 
 
-def run_replay(cache_dir, upstream):
+def run_replay(cache_dir, upstream, *, compare_release_flight=False):
     # Use the exact upstream checkout that produced the cache, without importing GPU models.
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
     from contracts.tracks import load_tracks
     from pipeline.media import sha256_file
     from pipeline.player_link.ball_evidence import rank_with_ball
+    from pipeline.player_link.evidence import track_segment
     from pipeline.player_link.events import LinkOptions
     from pipeline.player_link.proposals import force_target
 
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
     predictions = {}
     handoff = {}
+    release_handoff = {}
     for protocol_path in sorted((cache_dir / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         root = protocol_path.parent
         verify_cached_selector(root, upstream, revision)
@@ -73,7 +88,9 @@ def run_replay(cache_dir, upstream):
                 candidate = stronger_earlier_control(result)
                 return candidate["track_id"] if candidate is not None else result["shooter_track_id"]
 
-            inferred = infer_rim_crossing(ball)
+            crossing = rim_crossing_path(ball)
+            inferred = crossing[0] if crossing is not None else None
+            shifted_event = event
             shifted = original
             if inferred is not None:
                 actual_frame_time = round(inferred * source["fps"]) / source["fps"]
@@ -87,6 +104,7 @@ def run_replay(cache_dir, upstream):
                     shifted = nominate(shifted_event)
                 else:
                     inferred = None
+                    crossing = None
             predictions[clip] = dict(
                 nominal_goal_time_s=hint, inferred_rim_time_s=inferred, fps=source["fps"],
                 original=original["shooter_track_id"], stronger_earlier_control=shadow(original),
@@ -101,9 +119,54 @@ def run_replay(cache_dir, upstream):
                 tracks_sha256=sha256_file(event_dir / "tracks.jsonl"),
                 inferred_rim_time_s=inferred, link=shifted,
             )
+            if compare_release_flight:
+                ranked, reason = stationary_release_flight(
+                    tracks, ball, crossing, event["window_start_frame"], source["fps"],
+                )
+                alternative = shifted
+                if reason == "unique_stationary_launch" and ranked[0]["track_id"] != shifted["shooter_track_id"]:
+                    span = track_segment(ranked[0], tracks, source["fps"], shifted_event, options)
+                    alternative = apply_release_flight(shifted, ranked[0], span, event["window_start_frame"])
+                release_handoff[clip] = dict(handoff[clip], link=alternative)
+                predictions[clip].update(
+                    release_flight=alternative["shooter_track_id"], release_flight_reason=reason,
+                    release_flight_candidates=ranked[:5],
+                    reanchored_review_ids=[c["track_id"] for c in shifted.get("review_candidates", [])],
+                    release_flight_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
+                    reanchored_ball_contacts=sorted({
+                        tid for p in shifted.get("ball_path_audits", []) for tid in p["contact_track_ids"]
+                    }),
+                    reanchored_ball_eligible=sorted({
+                        tid for p in shifted.get("ball_path_audits", []) for tid in p["eligible_hypothesis_track_ids"]
+                    }),
+                    reanchored_earlier_controls=sorted({c["track_id"] for c in shifted.get("earlier_ball_controls", [])}),
+                )
     if not predictions:
         raise ValueError("No saved Link Player events in the selected run")
-    return revision, predictions, handoff
+    return revision, predictions, handoff, release_handoff
+
+
+def median_iou_sweep(clips, truth, strict_matches, predictions, variants):
+    supported = {
+        clip: {int(tid): value for tid, value in json.loads(truth[clip]["supported_raw_track_median_ious"]).items()}
+        for clip in clips
+    }
+    report = {}
+    for threshold in (.50, .45, .40, .35):
+        matches = {clip: {tid for tid, value in values.items() if value >= threshold}
+                   for clip, values in supported.items()}
+        if threshold == .50 and matches != {clip: strict_matches[clip] for clip in clips}:
+            raise ValueError("Track-level IoU diagnostics do not reproduce the strict baseline")
+        report[f"{threshold:.2f}"] = dict(
+            motip_found=sum(bool(ids) for ids in matches.values()),
+            newly_matched=sorted(c for c in clips if matches[c] and not strict_matches[c]),
+            multiple_matching_ids=sorted(c for c in clips if len(matches[c]) > 1),
+            additional_matching_ids={c: sorted(matches[c] - strict_matches[c])
+                                     for c in clips if matches[c] - strict_matches[c]},
+            top1_correct={variant: sum(predictions[c][variant] in matches[c] for c in clips)
+                          for variant in variants},
+        )
+    return report
 
 
 def evaluate(predictions, evaluation_csv):
@@ -115,6 +178,9 @@ def evaluate(predictions, evaluation_csv):
     matched = {clip: set(ast.literal_eval(truth[clip]["strict_matching_raw_track_ids"])) for clip in scorable}
     variants = dict(original="original", stronger_earlier_control="original",
                     reanchored="original", combined="stronger_earlier_control")
+    compare_release_flight = "release_flight" in next(iter(predictions.values()))
+    if compare_release_flight:
+        variants["release_flight"] = "reanchored"
     cohorts = {
         "all": scorable,
         "field_goals": [clip for clip in scorable if truth[clip]["action"] != "Free Throw"],
@@ -139,6 +205,25 @@ def evaluate(predictions, evaluation_csv):
                 changed=sum(predictions[c][variant] != predictions[c][reference] for c in source_clips),
                 gained=sorted(hits - old_hits), lost=sorted(old_hits - hits),
             )
+            if variant in ("reanchored", "release_flight") and compare_release_flight:
+                group[variant]["top3_correct"] = sum(
+                    bool(matched[c].intersection(predictions[c][f"{variant}_review_ids"][:3]))
+                    for c in clips
+                )
+        if all("supported_raw_track_median_ious" in row for row in truth.values()):
+            group["median_iou_sweep"] = median_iou_sweep(clips, truth, matched, predictions, variants)
+        if name == "free_throws" and compare_release_flight:
+            group["case_diagnostics"] = {
+                c: dict(
+                    gt_track_ids=sorted(matched[c]), original=predictions[c]["reanchored"],
+                    experimental=predictions[c]["release_flight"], reason=predictions[c]["release_flight_reason"],
+                    gt_contact=bool(matched[c].intersection(predictions[c]["reanchored_ball_contacts"])),
+                    gt_ball_eligible=bool(matched[c].intersection(predictions[c]["reanchored_ball_eligible"])),
+                    gt_removed_as_earlier_control=bool(matched[c].intersection(predictions[c]["reanchored_earlier_controls"])),
+                    gt_in_release_candidates=any(p["track_id"] in matched[c]
+                                                 for p in predictions[c]["release_flight_candidates"]),
+                ) for c in clips
+            }
         results[name] = group
     return results
 
@@ -148,21 +233,37 @@ def main():
     parser.add_argument("--cached-link-run", required=True, type=Path)
     parser.add_argument("--upstream-repo", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--data-dir", type=Path,
+                        help="M01 data root for the post-prediction median IoU sweep")
+    parser.add_argument("--compare-release-flight", action="store_true",
+                        help="Compare stationary rising launches to the reanchored five-tier baseline")
     args = parser.parse_args()
     cache = args.cached_link_run.resolve()
     out = args.output_dir.resolve()
     if out.is_relative_to(cache):
         parser.error("Replay reports must be outside the frozen Link Player run")
 
-    revision, predictions, handoff = run_replay(cache, args.upstream_repo.resolve())
+    revision, predictions, handoff, release_handoff = run_replay(
+        cache, args.upstream_repo.resolve(), compare_release_flight=args.compare_release_flight,
+    )
     from pipeline.media import atomic_json
 
     out.mkdir(parents=True, exist_ok=True)
     atomic_json(out / "predictions.json", predictions)
     atomic_json(out / "reanchored_links.json", dict(schema_version=1, selection_policy="reanchored",
                                                   upstream_commit=revision, events=handoff))
+    if release_handoff:
+        atomic_json(out / "release_flight_links.json", dict(schema_version=1, selection_policy="reanchored-release-flight",
+                                                          upstream_commit=revision, events=release_handoff))
     # Evaluation labels are read after all variants' nominations have been saved.
-    summary = {"upstream_commit": revision, **evaluate(predictions, cache / "m01_audit.csv")}
+    audit = cache / "m01_audit.csv"
+    if args.data_dir is not None:
+        audit = out / "audit" / "m01_audit.csv"
+        subprocess.run([
+            sys.executable, "-m", "cli.audit_shot_m01", "--data-dir", str(args.data_dir.resolve()),
+            "--run-dir", str(cache), "--output-dir", str(audit.parent),
+        ], check=True, stdout=subprocess.DEVNULL)
+    summary = {"upstream_commit": revision, **evaluate(predictions, audit)}
     atomic_json(out / "summary.json", summary)
     print(json.dumps(summary, indent=2), flush=True)
 

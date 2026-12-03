@@ -98,6 +98,48 @@ def test_rim_reanchor_requires_a_unique_observed_downward_crossing():
     assert infer_rim_crossing(rows() + rows(start=6., tid=2)) is None
 
 
+def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
+    from types import SimpleNamespace
+
+    from cli.replay_m01_selection import apply_release_flight
+    from reid_light.shot_selection import rim_crossing_path, stationary_release_flight
+
+    fps, window = 50, 200
+    rim_y = 205 - 450 * .92 + 330 * .92 ** 2
+    balls = []
+    for frame in range(240, 307, 2):
+        t = frame / fps
+        flight = max(0., t - 5.08)
+        balls.append(dict(
+            source_frame_idx=frame, source_timestamp_s=t,
+            ball_track=dict(ball_track_id=8, center_xy=(100 + 60 * flight, 205 - 450 * flight + 330 * flight ** 2),
+                            observed=True, confirmed=True),
+            rims=[dict(bbox_xyxy=(135, rim_y - 5, 175, rim_y + 5))],
+        ))
+    crossing = rim_crossing_path(balls)
+    assert 5.98 <= crossing[0] <= 6.02 and crossing[1] == 8
+
+    def track(tid, box, frames):
+        return [SimpleNamespace(frame_idx=f - window, track_id=tid, bbox_xyxy=box, det_score=.9) for f in frames]
+
+    shooter = track(4, (80, 200, 120, 300), range(230, 308))
+    under_rim = track(9, (140, 72, 180, 172), range(230, 308))
+    candidates, reason = stationary_release_flight(shooter + under_rim, balls, crossing, window, fps)
+    assert reason == "unique_stationary_launch"
+    assert [c["track_id"] for c in candidates] == [4]
+    link = dict(event_id="M01_010", shooter_track_id=9, review_candidates=[dict(track_id=9)])
+    span = dict(source_start_frame=250, source_end_frame_inclusive=280)
+    revised = apply_release_flight(link, candidates[0], span, window)
+    assert revised["shooter_track_id"] == 4 and revised["trajectory"] == span
+    assert [c["track_id"] for c in revised["review_candidates"]] == [4, 9]
+    assert link["shooter_track_id"] == 9
+
+    duplicate = track(7, (80, 200, 120, 300), range(230, 308))
+    assert stationary_release_flight(shooter + duplicate, balls, crossing, window, fps)[1] == "ambiguous_launch_evidence"
+    fragmented = [obj for obj in balls if not 267 <= obj["source_frame_idx"] <= 287]
+    assert stationary_release_flight(shooter, fragmented, crossing, window, fps)[1] == "rim_path_does_not_reach_release_window"
+
+
 def test_jersey_comparison_uses_disjoint_views_and_abstains_on_disagreement():
     from unittest.mock import Mock
 
@@ -150,6 +192,27 @@ def test_m01_audit_separates_unscorable_tracks_and_wrong_selection():
     assert result["strict_matching_raw_track_ids"] == [7]
     assert result["gt_rank_in_exported_candidates"] == 2
     assert result["selection_reason"] == "gt_track_exported_in_candidates_but_not_selected"
+
+
+def test_m01_sweep_only_relaxes_median_and_reports_added_eligible_ids():
+    from cli.audit_shot_m01 import audit_selection
+    from cli.replay_m01_selection import median_iou_sweep
+
+    bbox = (0, 0, 100, 100)
+    event = dict(goal_frame=100, fps=50, visible_boxes={f: bbox for f in range(95, 104)})
+    qualified_at_40 = Tracklet("clip:T0002", "M01", "clip", 2, [
+        FrameObservation(f, f / 50, bbox if f < 98 else (0, 0, 42, 100)) for f in range(95, 104)
+    ])
+    too_few = Tracklet("clip:T0003", "M01", "clip", 3, [
+        FrameObservation(f, f / 50, bbox) for f in (99, 100)
+    ])
+    truth = dict(clip=audit_selection(event, dict(shooter_track_id=2), [qualified_at_40, too_few]))
+    assert not truth["clip"]["strict_matching_raw_track_ids"]
+    report = median_iou_sweep(["clip"], truth, {"clip": set()}, {"clip": {"reanchored": 2}}, ["reanchored"])
+    assert report["0.50"]["motip_found"] == report["0.45"]["motip_found"] == 0
+    assert report["0.40"]["newly_matched"] == ["clip"]
+    assert report["0.35"]["additional_matching_ids"] == {"clip": [2]}
+    assert report["0.40"]["top1_correct"] == {"reanchored": 1}
 
 
 def test_m01_shadow_replay_uses_recovered_track_own_span(tmp_path):

@@ -506,10 +506,12 @@ def compare_appearance_ranks(baseline_rows, variant_rows):
 def run_m01(args, events, out):
     by_id = {e["event_id"]: e for e in events}
     replay = None
+    replay_policy = None
     if args.replayed_links:
         manifest = json.loads(args.replayed_links.read_text())
-        if manifest.get("schema_version") != 1 or manifest.get("selection_policy") != "reanchored":
-            raise ValueError("Expected reanchored_links.json from cli.replay_m01_selection")
+        replay_policy = manifest.get("selection_policy")
+        if manifest.get("schema_version") != 1 or replay_policy not in {"reanchored", "reanchored-release-flight"}:
+            raise ValueError("Expected a link manifest from cli.replay_m01_selection")
         replay = manifest["events"]
         if by_id.keys() - replay.keys():
             raise ValueError("Replay does not contain every requested clip")
@@ -608,7 +610,7 @@ def run_m01(args, events, out):
         for name, variant in variants.items():
             variant_rows[name].append(score_clip(evaluation_event, link, raw_tracks, variant, reid_input=reid_input))
     summary = {
-        "selection_policy": "reanchored" if replay is not None else args.selection_policy,
+        "selection_policy": replay_policy or args.selection_policy,
         "replayed_links": str(args.replayed_links.resolve()) if args.replayed_links else None,
         "segment_policy": args.segment_policy,
         "extended_reid_inputs": sum(n["reid_input_extended"] for n in nominations.values()),
