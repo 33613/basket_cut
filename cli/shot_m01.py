@@ -23,8 +23,10 @@ from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal,
 from reid_light.jersey_comparison import compare_jersey_readers
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.review_model import EBARDReviewModel
+from reid_light.schemas import NumberPrediction, VALID_JERSEY_SET
 from reid_light.shot_selection import stronger_earlier_control
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
+from reid_light.step4_appearance_reid import TrackletAppearanceExtractor
 from reid_light.step5_matcher_gallery import MatchIdentityGallery
 
 
@@ -316,6 +318,11 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
     profile = gallery.profiles.get(decision.player_id) if decision else None
     expected = (event["team_color"], event["jersey_number"])
     predicted = (profile.color_name, profile.jersey_number) if profile else None
+    matching_profiles = {
+        p.player_id for p in gallery.profiles.values() if (p.color_name, p.jersey_number) == expected
+    }
+    rankings = decision.candidate_rankings if decision else []
+    expected_rank = next((i for i, (pid, _) in enumerate(rankings, 1) if pid in matching_profiles), None)
     return dict(
         clip=clip, action=event["action_label"], goal_frame=int(event["goal_frame"]),
         gt_visible_frames_near_goal=gt_frame_count, gt_scorable=gt_scorable,
@@ -341,6 +348,8 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
         reid_reason=decision.reason if decision else None,
         reid_appearance_distance=decision.best_distance if decision else None,
         reid_appearance_margin=decision.margin if decision else None,
+        correct_identity_in_gallery=bool(matching_profiles),
+        correct_identity_rank_in_exported_top5=expected_rank,
         direct_jersey_number=jersey.number if jersey else None,
         direct_jersey_abstain_reason=jersey.abstain_reason if jersey else None,
         direct_jersey_correct=(jersey is not None and jersey.number == expected[1]) if segment[2] else None,
@@ -397,16 +406,59 @@ def build_ocr_assisted_gallery(baseline):
     return alternative
 
 
-def gallery_with_numbers(baseline, numbers, *, ebqwen=False):
+def gallery_with_numbers(baseline, numbers, *, ebqwen=False, appearances=None):
     alternative = MatchIdentityGallery(baseline.match_id, baseline.cfg)
     alternative.resolve_all(
-        list(baseline.tracklets.values()), baseline.teams, numbers, baseline.appearances,
+        list(baseline.tracklets.values()), baseline.teams, numbers,
+        baseline.appearances if appearances is None else appearances,
         cannot_link=baseline.cannot_link,
     )
     if ebqwen:
         for decision in alternative.decisions.values():
             if decision.status == "anchor":
                 decision.reason = "ebqwen_two_frame_groups_agree"
+    return alternative
+
+
+def gallery_with_cached_ebqwen(baseline, trace, saved):
+    """Replay accepted reads only when they refer to the exact recorded scorer segments."""
+    numbers = {}
+    for uid, track in baseline.tracklets.items():
+        source = saved["track_sources"].get(uid)
+        if source is None or (
+            source["clip_id"], source["raw_track_id"], source["start_frame"], source["end_frame"],
+            source["split_from_uid"],
+        ) != (track.clip_id, track.raw_track_id, track.start_frame, track.end_frame, track.split_from_uid):
+            raise ValueError(f"{uid}: clean track differs from the EBQwen run")
+        read = trace[uid]
+        number = read["number"]
+        if number is not None:
+            groups = read["frame_groups"]
+            if (number not in VALID_JERSEY_SET or read["answers"] != [number, number]
+                    or len(groups) != 2 or not all(groups) or set(groups[0]).intersection(groups[1])
+                    or not (set(groups[0]) | set(groups[1])).issubset(track.frame_set)):
+                raise ValueError(f"{uid}: invalid or mismatched EBQwen consensus")
+        numbers[uid] = NumberPrediction(number, confidence=float(number is not None),
+                                        abstain_reason=read["abstain_reason"])
+    gallery = gallery_with_numbers(baseline, numbers, ebqwen=True)
+    for uid, decision in gallery.decisions.items():
+        expected = saved["decisions"][uid]
+        if (decision.status, decision.player_id, decision.team_id) != (
+            expected["status"], expected["player_id"], expected["team_id"],
+        ):
+            raise ValueError(f"{uid}: cached EBQwen baseline did not reproduce the saved identity decision")
+    return gallery
+
+
+def gallery_with_osnet(baseline, extractor):
+    tracks = [t for uid, t in baseline.tracklets.items()
+              if uid in baseline.teams and not baseline.teams[uid].is_referee]
+    alternative = gallery_with_numbers(
+        baseline, baseline.numbers, ebqwen=True, appearances=extractor.extract_tracklets(tracks),
+    )
+    if ({pid: p.anchor_track_uids for pid, p in baseline.profiles.items()}
+            != {pid: p.anchor_track_uids for pid, p in alternative.profiles.items()}):
+        raise ValueError("The appearance comparison changed the OCR anchors")
     return alternative
 
 
@@ -437,6 +489,20 @@ def compare_m01_scores(out, rows, variant_rows):
     return summary
 
 
+def compare_appearance_ranks(baseline_rows, variant_rows):
+    pairs = [(b, v) for b, v in zip(baseline_rows, variant_rows, strict=True)
+             if b["reid_segment_correct"] and not b["identity_assigned"]]
+    eligible = [(b, v) for b, v in pairs if b["correct_identity_in_gallery"]]
+    return {
+        "baseline_unassigned_on_correct_segment": len(pairs),
+        "with_correct_identity_in_gallery": len(eligible),
+        "siglip_rank1": sum(b["correct_identity_rank_in_exported_top5"] == 1 for b, _ in eligible),
+        "osnet_rank1": sum(v["correct_identity_rank_in_exported_top5"] == 1 for _, v in eligible),
+        "siglip_top5": sum(b["correct_identity_rank_in_exported_top5"] is not None for b, _ in eligible),
+        "osnet_top5": sum(v["correct_identity_rank_in_exported_top5"] is not None for _, v in eligible),
+    }
+
+
 def run_m01(args, events, out):
     by_id = {e["event_id"]: e for e in events}
     replay = None
@@ -449,6 +515,12 @@ def run_m01(args, events, out):
             raise ValueError("Replay does not contain every requested clip")
     cfg = load_config()
     configure_local_models(cfg, args.model_dir, None)
+    if args.cached_ebqwen_run:
+        cached_model = args.cached_ebqwen_run / "ebqwen"
+        trace = json.loads((cached_model / "jersey_reads.json").read_text())
+        saved_ebqwen = json.loads((cached_model / "gallery_report.json").read_text())
+        if not args.osnet_weights.is_file():
+            raise FileNotFoundError(f"Missing local OSNet-AIN weights: {args.osnet_weights}")
     if args.cached_link_run:
         link_runs = (p.parent for p in sorted(
             (args.cached_link_run / "link").glob("[0-9]*-[0-9]*/protocol.json")
@@ -502,6 +574,11 @@ def run_m01(args, events, out):
         variants["parseq-same-views"] = gallery_with_numbers(gallery, matched_parseq)
         variants["ebqwen"] = gallery_with_numbers(gallery, ebqwen, ebqwen=True)
         atomic_json(out / "ebqwen" / "jersey_reads.json", trace)
+    if args.cached_ebqwen_run:
+        variants["ebqwen"] = gallery_with_cached_ebqwen(gallery, trace, saved_ebqwen)
+        osnet_cfg = replace(cfg.step4_reid, backend="osnet_ain", osnet_weights=str(args.osnet_weights.resolve()))
+        encoder = TrackletAppearanceExtractor(osnet_cfg, weights_dir=args.model_dir, device=args.device)
+        variants["ebqwen-osnet"] = gallery_with_osnet(variants["ebqwen"], encoder)
     for name, variant in variants.items():
         pipe.export_gallery_report(variant, out / name / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
@@ -550,10 +627,21 @@ def run_m01(args, events, out):
     }
     for name, key in (("ocr-assisted", "ocr_assistance_comparison"),
                       ("parseq-same-views", "parseq_same_views"),
-                      ("ebqwen", "ebqwen_comparison")):
+                      ("ebqwen", "ebqwen_comparison"),
+                      ("ebqwen-osnet", "ebqwen_osnet_comparison")):
         if name in variants:
-            reference = variant_rows["parseq-same-views"] if name == "ebqwen" else rows
+            if name == "ebqwen-osnet":
+                reference = variant_rows["ebqwen"]
+            elif name == "ebqwen" and "parseq-same-views" in variants:
+                reference = variant_rows["parseq-same-views"]
+            else:
+                reference = rows
             summary[key] = compare_m01_scores(out / name, reference, variant_rows[name])
+    if args.cached_ebqwen_run:
+        summary["cached_ebqwen_run"] = str(args.cached_ebqwen_run.resolve())
+        summary["appearance_comparison"] = compare_appearance_ranks(
+            variant_rows["ebqwen"], variant_rows["ebqwen-osnet"],
+        )
     atomic_json(out / "m01_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
@@ -581,6 +669,9 @@ def main():
                         help="Local EBQwen weights to test a replacement jersey reader")
     parser.add_argument("--ebqwen-processor", type=Path,
                         help="Local Qwen2.5-VL-3B-Instruct processor files")
+    parser.add_argument("--cached-ebqwen-run", type=Path,
+                        help="Freeze an EBQwen run's saved numbers for a SigLIP vs OSNet-AIN comparison")
+    parser.add_argument("--osnet-weights", type=Path, help="Local OSNet-AIN checkpoint")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
     parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
@@ -600,6 +691,10 @@ def main():
         parser.error("--replayed-links requires the original --cached-link-run and default --selection-policy")
     if (args.compare_ebqwen is None) != (args.ebqwen_processor is None):
         parser.error("--compare-ebqwen and --ebqwen-processor are used together")
+    if (args.cached_ebqwen_run is None) != (args.osnet_weights is None):
+        parser.error("--cached-ebqwen-run and --osnet-weights are used together")
+    if args.cached_ebqwen_run and args.compare_ebqwen is not None:
+        parser.error("Choose either new EBQwen inference or cached EBQwen reads")
     if args.compare_ebqwen is not None:
         for path in (args.compare_ebqwen, args.ebqwen_processor):
             if not (path / "config.json").is_file():
@@ -610,6 +705,8 @@ def main():
     out = args.output_dir.resolve()
     if args.cached_link_run and out.is_relative_to(args.cached_link_run.resolve()):
         parser.error("Replay output must be outside the original Link Player run")
+    if args.cached_ebqwen_run and out.is_relative_to(args.cached_ebqwen_run.resolve()):
+        parser.error("Comparison output must be outside the frozen EBQwen run")
     out.mkdir(parents=True, exist_ok=True)
     with (out / ".run.lock").open("a") as lock:
         try:

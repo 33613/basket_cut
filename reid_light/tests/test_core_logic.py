@@ -46,6 +46,41 @@ def test_normalize_jersey_preserves_double_zero_vs_zero():
     assert normalize_jersey_label("105") is None
 
 
+def test_m01_cached_ebqwen_keeps_anchors_in_appearance_comparison():
+    from unittest.mock import Mock
+    import pytest
+
+    from cli.shot_m01 import gallery_with_cached_ebqwen, gallery_with_osnet
+
+    track = Tracklet("shooter", "M01", "M01_001", 1, [
+        FrameObservation(f, f / 50, (10, 10, 30, 70)) for f in (5, 8)
+    ])
+    team = TeamPrediction(0, "yellow")
+    siglip = AppearanceRepresentation(np.array([1., 0.]), np.array([[1., 0.]]), np.ones(1))
+    osnet = AppearanceRepresentation(np.array([0., 1.]), np.array([[0., 1.]]), np.ones(1))
+    baseline = MatchIdentityGallery("M01")
+    baseline.resolve_all([track], {"shooter": team}, {}, {"shooter": siglip})
+    trace = {"shooter": dict(number="00", answers=["00", "00"], frame_groups=[[5], [8]], abstain_reason=None)}
+    saved = dict(
+        track_sources={"shooter": dict(clip_id="M01_001", raw_track_id=1, start_frame=5,
+                                      end_frame=8, split_from_uid=None)},
+        decisions={"shooter": dict(status="anchor", player_id="M01:T0:#00", team_id=0)},
+    )
+    frozen = gallery_with_cached_ebqwen(baseline, trace, saved)
+    extractor = Mock()
+    extractor.extract_tracklets.return_value = {"shooter": osnet}
+    alternative = gallery_with_osnet(frozen, extractor)
+    extractor.extract_tracklets.assert_called_once_with([track])
+    assert alternative.appearances["shooter"] is osnet
+    assert frozen.appearances["shooter"] is siglip
+    assert alternative.teams["shooter"] is team
+    assert alternative.profiles["M01:T0:#00"].anchor_track_uids == ["shooter"]
+
+    trace["shooter"]["frame_groups"] = [[5], [5]]
+    with pytest.raises(ValueError, match="consensus"):
+        gallery_with_cached_ebqwen(baseline, trace, saved)
+
+
 def test_rim_reanchor_requires_a_unique_observed_downward_crossing():
     from reid_light.shot_selection import infer_rim_crossing
 
