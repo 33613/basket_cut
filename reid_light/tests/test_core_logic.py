@@ -857,3 +857,156 @@ def test_manually_excluding_pending_non_player_keeps_other_cluster_members():
     assert not gallery.tracklets["a"].is_target_scorer
     assert gallery.pending_clusters[cid] == ["b"]
     assert gallery.summary_stats()["referee_filtered"] == 1
+
+
+def test_kpr_pair_distances_match_cross_clip_contract_and_ignore_occluded_parts():
+    from pipeline.identity.cross_clip import part_distances
+    from reid_light.kpr import kpr_pair_distances
+
+    rng = np.random.default_rng(7)
+    raw = rng.normal(size=(4, 5, 8)).astype(np.float32)
+    emb = raw / np.linalg.norm(raw, axis=-1, keepdims=True)
+    vis = np.array([
+        [1.0, 0.8, 0.6, 0.0, 0.4],
+        [0.9, 0.7, 0.0, 0.5, 0.3],
+        [0.0, 1.0, 0.0, 0.0, 0.0],  # Only 1 visible part -> < min_common_parts=2
+        [1.0, 0.9, 0.8, 0.7, 0.6],
+    ], dtype=np.float32)
+
+    ref = part_distances(emb, vis, min_common_parts=2)
+    got = kpr_pair_distances(emb, vis, emb, vis, min_common_parts=2)
+    finite = np.isfinite(ref)
+    assert np.allclose(got[finite], ref[finite], atol=1e-5)
+    assert np.all(got[~finite] == 1.0)
+
+
+def test_gallery_resolves_kpr_part_representations_and_preserves_frozen_anchors():
+    from unittest.mock import Mock
+    from cli.shot_m01 import compare_appearance_ranks, gallery_with_kpr
+    from reid_light.kpr import build_kpr_representation
+
+    tracks = [
+        Tracklet(uid, "M01", f"M01_00{i+1}", 1, [FrameObservation(5, 0.1, (0, 0, 40, 90))],
+                 is_target_scorer=True)
+        for i, uid in enumerate(("anc_9", "anc_3", "qry_9"))
+    ]
+    teams = {t.track_uid: TeamPrediction(0, "yellow") for t in tracks}
+    numbers = {
+        "anc_9": NumberPrediction("9", confidence=1.0),
+        "anc_3": NumberPrediction("3", confidence=1.0),
+        "qry_9": NumberPrediction(None, abstain_reason="ebqwen_unreadable_or_invalid"),
+    }
+    # SigLIP collapses teammates together; KPR separates non-jersey parts (head/legs/shoes)
+    collapsed = AppearanceRepresentation(
+        np.array([1.0, 0.0], dtype=np.float32),
+        np.array([[1.0, 0.0]], dtype=np.float32),
+        np.ones(1, dtype=np.float32),
+    )
+    baseline = MatchIdentityGallery("M01")
+    baseline.resolve_all(tracks, teams, numbers, {t.track_uid: collapsed for t in tracks})
+    assert baseline.decisions["qry_9"].status == "pending_review"
+
+    p9 = np.array([[[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], dtype=np.float32)
+    p3 = np.array([[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]], dtype=np.float32)
+    # Query has part 0 occluded (vis=0), parts 1 & 2 visible and matching #9!
+    q9 = np.array([[[0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]], dtype=np.float32)
+    v_full = np.ones((1, 3), dtype=np.float32)
+    v_occ = np.array([[0.0, 1.0, 1.0]], dtype=np.float32)
+    kpr_reps = {
+        "anc_9": build_kpr_representation(p9, v_full, np.ones(1), [5], backend_name="kpr_sports_none"),
+        "anc_3": build_kpr_representation(p3, v_full, np.ones(1), [5], backend_name="kpr_sports_none"),
+        "qry_9": build_kpr_representation(q9, v_occ, np.ones(1), [5], backend_name="kpr_sports_none"),
+    }
+    extractor = Mock()
+    extractor.extract_both_modes.return_value = (kpr_reps, kpr_reps)
+    g_none, g_kp = gallery_with_kpr(baseline, extractor)
+    assert g_none.decisions["qry_9"].status == "auto_reid"
+    assert g_none.decisions["qry_9"].player_id == "M01:T0:#9"
+    assert g_kp.profiles["M01:T0:#9"].anchor_track_uids == ["anc_9"]
+
+    base_rows = [dict(reid_segment_correct=True, identity_assigned=False,
+                      correct_identity_in_gallery=True, correct_identity_rank_in_exported_top5=2)]
+    kpr_rows = [dict(reid_segment_correct=True, identity_assigned=True,
+                     correct_identity_in_gallery=True, correct_identity_rank_in_exported_top5=1)]
+    ranks = compare_appearance_ranks(base_rows, kpr=kpr_rows, kpr_kp=kpr_rows)
+    assert ranks == {
+        "baseline_unassigned_on_correct_segment": 1,
+        "with_correct_identity_in_gallery": 1,
+        "siglip_rank1": 0,
+        "siglip_top5": 1,
+        "kpr_rank1": 1,
+        "kpr_top5": 1,
+        "kpr_kp_rank1": 1,
+        "kpr_kp_top5": 1,
+    }
+
+
+def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
+    import hashlib
+    import pytest
+    import torch
+    from reid_light.kpr import KPRSubprocessExtractor
+
+    ckpt = tmp_path / "kpr.pth.tar"
+    ckpt.write_bytes(b"trusted-kpr-weights")
+    sha = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    fake_repo = tmp_path / "repo"
+    pkg = fake_repo / "pipeline" / "identity"
+    tools_pkg = fake_repo / "tools" / "models"
+    pkg.mkdir(parents=True)
+    tools_pkg.mkdir(parents=True)
+    for init_dir in (fake_repo / "pipeline", pkg, fake_repo / "tools", tools_pkg):
+        (init_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tools_pkg / "kpr_checkpoint.py").write_text(
+        "import hashlib\n"
+        "def sha256_file(p): return hashlib.sha256(p.read_bytes()).hexdigest()\n",
+        encoding="utf-8",
+    )
+    (pkg / "kpr_backend.py").write_text(
+        "import torch\n"
+        "class KPRBackend:\n"
+        "    def __init__(self, *, prompt_mode, **kw): self.mode = prompt_mode\n"
+        "    def extract(self, samples, *, batch_size):\n"
+        "        n = len(samples)\n"
+        "        val = [0.0, 1.0] if self.mode == 'keypoints' else [1.0, 0.0]\n"
+        "        if self.mode == 'keypoints':\n"
+        "            assert all('keypoints_xyc' in s for s in samples)\n"
+        "        emb = torch.tensor(val, dtype=torch.float32).view(1, 1, 2).repeat(n, 3, 1)\n"
+        "        vis = torch.ones((n, 3), dtype=torch.float32)\n"
+        "        return emb, vis\n",
+        encoding="utf-8",
+    )
+
+    crop = _solid_crop((200, 180, 20), h=64, w=32)
+    kp = np.zeros((17, 3), dtype=np.float32)
+    kp[5] = [10.0, 15.0, 0.9]
+    obs_kp = FrameObservation(1, 0.02, (0, 0, 32, 64), crop_rgb=crop, keypoints_xyc=kp, quality_score=0.9)
+    obs_no_kp = FrameObservation(2, 0.04, (0, 0, 32, 64), crop_rgb=crop, keypoints_xyc=None, quality_score=0.8)
+    track = Tracklet("t1", "M01", "M01_001", 1, [obs_kp, obs_no_kp], is_target_scorer=True)
+
+    ext = KPRSubprocessExtractor(
+        kpr_python=Path(sys.executable),
+        kpr_root=tmp_path,
+        checkpoint_path=ckpt,
+        config_path=ckpt,
+        device="cpu",
+        expected_sha256=sha,
+    )
+    ext.repo_root = fake_repo
+    rep_none, rep_kp = ext.extract_both_modes([track])
+    assert np.allclose(rep_none["t1"].frame_embeddings[:, 0, :], [1.0, 0.0])
+    # First frame had valid keypoints -> [0, 1]; second had None -> reused none [1, 0]
+    assert np.allclose(rep_kp["t1"].frame_embeddings[0, 0, :], [0.0, 1.0])
+    assert np.allclose(rep_kp["t1"].frame_embeddings[1, 0, :], [1.0, 0.0])
+
+    ext_bad = KPRSubprocessExtractor(
+        kpr_python=Path(sys.executable),
+        kpr_root=tmp_path,
+        checkpoint_path=ckpt,
+        config_path=ckpt,
+        device="cpu",
+        expected_sha256="0" * 64,
+    )
+    ext_bad.repo_root = fake_repo
+    with pytest.raises( Exception ):
+        ext_bad.extract_both_modes([track])

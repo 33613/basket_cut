@@ -141,11 +141,13 @@ class NumberPrediction:
 class AppearanceRepresentation:
     """Tracklet-level pooled appearance feature and top-K frame bank."""
 
-    embedding: np.ndarray  # L2-normalized 1D vector (D,)
-    frame_embeddings: np.ndarray  # shape (K, D), L2-normalized
+    embedding: np.ndarray  # L2-normalized 1D vector (D,) or part matrix (P, D)
+    frame_embeddings: np.ndarray  # shape (K, D) or (K, P, D), L2-normalized
     frame_weights: np.ndarray  # shape (K,)
     frame_indices: list[int] = field(default_factory=list)
     backend_name: str = "osnet_ain"
+    part_visibility: np.ndarray | None = field(default=None, repr=False)
+    frame_part_visibility: np.ndarray | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -159,8 +161,10 @@ class PlayerProfile:
     color_name: str = "unknown"
     anchor_track_uids: list[str] = field(default_factory=list)
     assigned_track_uids: list[str] = field(default_factory=list)
-    prototype_embeddings: np.ndarray | None = field(default=None, repr=False)  # shape (M, D)
-    centroid_embedding: np.ndarray | None = field(default=None, repr=False)  # shape (D,)
+    prototype_embeddings: np.ndarray | None = field(default=None, repr=False)  # shape (M, D) or (M, P, D)
+    centroid_embedding: np.ndarray | None = field(default=None, repr=False)  # shape (D,) or (P, D)
+    prototype_visibility: np.ndarray | None = field(default=None, repr=False)  # shape (M, P)
+    centroid_visibility: np.ndarray | None = field(default=None, repr=False)  # shape (P,)
     best_thumbnail_rgb: np.ndarray | None = field(default=None, repr=False)
 
     @property

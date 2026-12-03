@@ -21,6 +21,7 @@ from typing import Sequence
 import numpy as np
 
 from reid_light.config import Step5GalleryConfig
+from reid_light.kpr import kpr_pair_distances, pool_kpr_parts
 from reid_light.schemas import (
     AppearanceRepresentation,
     AssignmentDecision,
@@ -37,9 +38,30 @@ def track_to_profile_distance(
     rep: AppearanceRepresentation,
     profile: PlayerProfile,
 ) -> float:
-    """Set-to-set cosine distance combining centroid stability and best-view alignment."""
+    """Set-to-set distance combining centroid stability and best-view alignment."""
     if profile.centroid_embedding is None or profile.prototype_embeddings is None:
         return 1.0
+    if rep.part_visibility is not None and profile.centroid_visibility is not None:
+        if rep.frame_part_visibility is None or profile.prototype_visibility is None:
+            return 1.0
+        d_centroid = float(
+            kpr_pair_distances(
+                rep.embedding[None],
+                rep.part_visibility[None],
+                profile.centroid_embedding[None],
+                profile.centroid_visibility[None],
+            )[0, 0]
+        )
+        dist_mat = kpr_pair_distances(
+            rep.frame_embeddings,
+            rep.frame_part_visibility,
+            profile.prototype_embeddings,
+            profile.prototype_visibility,
+        )
+        best_per_query = np.min(dist_mat, axis=1)
+        k = min(2, len(best_per_query))
+        d_pair = float(np.mean(np.sort(best_per_query)[:k]))
+        return float(0.50 * d_centroid + 0.50 * d_pair)
     d_centroid = 1.0 - float(np.dot(rep.embedding, profile.centroid_embedding))
     # Pairwise cosine similarity between query top frames and gallery prototypes
     sim_mat = rep.frame_embeddings @ profile.prototype_embeddings.T  # (Kq, Mp)
@@ -54,6 +76,24 @@ def track_to_track_distance(
     rep_a: AppearanceRepresentation,
     rep_b: AppearanceRepresentation,
 ) -> float:
+    if rep_a.part_visibility is not None and rep_b.part_visibility is not None:
+        if rep_a.frame_part_visibility is None or rep_b.frame_part_visibility is None:
+            return 1.0
+        d_cent = float(
+            kpr_pair_distances(
+                rep_a.embedding[None],
+                rep_a.part_visibility[None],
+                rep_b.embedding[None],
+                rep_b.part_visibility[None],
+            )[0, 0]
+        )
+        dist_mat = kpr_pair_distances(
+            rep_a.frame_embeddings,
+            rep_a.frame_part_visibility,
+            rep_b.frame_embeddings,
+            rep_b.frame_part_visibility,
+        )
+        return float(0.55 * d_cent + 0.45 * float(np.min(dist_mat)))
     d_cent = 1.0 - float(np.dot(rep_a.embedding, rep_b.embedding))
     sim_mat = rep_a.frame_embeddings @ rep_b.frame_embeddings.T
     top_sim = float(np.max(sim_mat))
@@ -163,6 +203,7 @@ class MatchIdentityGallery:
 
     def _refresh_profile_prototypes(self, profile: PlayerProfile) -> None:
         all_vecs: list[np.ndarray] = []
+        all_vis: list[np.ndarray] = []
         best_thumb = profile.best_thumbnail_rgb
         best_qual = -1.0
 
@@ -171,6 +212,9 @@ class MatchIdentityGallery:
             if rep is not None:
                 for vec in rep.frame_embeddings:
                     all_vecs.append(vec)
+                if rep.frame_part_visibility is not None:
+                    for vis in rep.frame_part_visibility:
+                        all_vis.append(vis)
             t = self.tracklets.get(uid)
             if t is not None:
                 for obs in t.clean_observations():
@@ -183,10 +227,33 @@ class MatchIdentityGallery:
             return
 
         stacked = np.stack(all_vecs, axis=0)
+        limit = self.cfg.max_prototypes_per_player
+        if all_vis and len(all_vis) == len(all_vecs):
+            stacked_vis = np.stack(all_vis, axis=0).astype(np.float32)
+            centroid, centroid_vis = pool_kpr_parts(stacked, stacked_vis)
+            if len(stacked) <= limit:
+                protos = stacked
+                proto_vis = stacked_vis
+            else:
+                chosen = [0]
+                while len(chosen) < limit:
+                    dists = kpr_pair_distances(
+                        stacked, stacked_vis, stacked[chosen], stacked_vis[chosen],
+                    )
+                    min_dist_to_chosen = np.min(dists, axis=1)
+                    min_dist_to_chosen[chosen] = -1.0
+                    chosen.append(int(np.argmax(min_dist_to_chosen)))
+                protos = stacked[chosen]
+                proto_vis = stacked_vis[chosen]
+            profile.prototype_embeddings = protos.astype(np.float32)
+            profile.centroid_embedding = centroid
+            profile.prototype_visibility = proto_vis.astype(np.float32)
+            profile.centroid_visibility = centroid_vis
+            return
+
         centroid = l2_normalize(np.mean(stacked, axis=0)).astype(np.float32)
 
         # Farthest-point / diverse high-quality prototype selection up to max_prototypes_per_player
-        limit = self.cfg.max_prototypes_per_player
         if len(stacked) <= limit:
             protos = stacked
         else:
@@ -200,6 +267,8 @@ class MatchIdentityGallery:
 
         profile.prototype_embeddings = protos.astype(np.float32)
         profile.centroid_embedding = centroid
+        profile.prototype_visibility = None
+        profile.centroid_visibility = None
 
     def resolve_all(
         self,

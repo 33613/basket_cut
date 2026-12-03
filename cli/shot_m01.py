@@ -21,6 +21,7 @@ from pipeline.media import atomic_json, sha256_file
 from reid_light.config import load_config
 from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal, load_m01_events
 from reid_light.jersey_comparison import compare_jersey_readers
+from reid_light.kpr import KPRSubprocessExtractor
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.review_model import EBARDReviewModel
 from reid_light.schemas import NumberPrediction, VALID_JERSEY_SET
@@ -450,16 +451,30 @@ def gallery_with_cached_ebqwen(baseline, trace, saved):
     return gallery
 
 
-def gallery_with_osnet(baseline, extractor):
-    tracks = [t for uid, t in baseline.tracklets.items()
-              if uid in baseline.teams and not baseline.teams[uid].is_referee]
+def gallery_with_appearances(baseline, appearances):
     alternative = gallery_with_numbers(
-        baseline, baseline.numbers, ebqwen=True, appearances=extractor.extract_tracklets(tracks),
+        baseline, baseline.numbers, ebqwen=True, appearances=appearances,
     )
     if ({pid: p.anchor_track_uids for pid, p in baseline.profiles.items()}
             != {pid: p.anchor_track_uids for pid, p in alternative.profiles.items()}):
         raise ValueError("The appearance comparison changed the OCR anchors")
     return alternative
+
+
+def gallery_with_osnet(baseline, extractor):
+    tracks = [t for uid, t in baseline.tracklets.items()
+              if uid in baseline.teams and not baseline.teams[uid].is_referee]
+    return gallery_with_appearances(baseline, extractor.extract_tracklets(tracks))
+
+
+def gallery_with_kpr(baseline, extractor):
+    tracks = [t for uid, t in baseline.tracklets.items()
+              if uid in baseline.teams and not baseline.teams[uid].is_referee]
+    rep_none, rep_kp = extractor.extract_both_modes(tracks)
+    return (
+        gallery_with_appearances(baseline, rep_none),
+        gallery_with_appearances(baseline, rep_kp),
+    )
 
 
 def write_m01_scores(out, rows):
@@ -489,18 +504,32 @@ def compare_m01_scores(out, rows, variant_rows):
     return summary
 
 
-def compare_appearance_ranks(baseline_rows, variant_rows):
-    pairs = [(b, v) for b, v in zip(baseline_rows, variant_rows, strict=True)
-             if b["reid_segment_correct"] and not b["identity_assigned"]]
-    eligible = [(b, v) for b, v in pairs if b["correct_identity_in_gallery"]]
-    return {
-        "baseline_unassigned_on_correct_segment": len(pairs),
-        "with_correct_identity_in_gallery": len(eligible),
-        "siglip_rank1": sum(b["correct_identity_rank_in_exported_top5"] == 1 for b, _ in eligible),
-        "osnet_rank1": sum(v["correct_identity_rank_in_exported_top5"] == 1 for _, v in eligible),
-        "siglip_top5": sum(b["correct_identity_rank_in_exported_top5"] is not None for b, _ in eligible),
-        "osnet_top5": sum(v["correct_identity_rank_in_exported_top5"] is not None for _, v in eligible),
+def compare_appearance_ranks(baseline_rows, variant_rows=None, **extra_variants):
+    named = {}
+    if variant_rows is not None:
+        named["osnet"] = variant_rows
+    named.update(extra_variants)
+    unassigned_idx = [
+        i for i, b in enumerate(baseline_rows)
+        if b["reid_segment_correct"] and not b["identity_assigned"]
+    ]
+    eligible_idx = [i for i in unassigned_idx if baseline_rows[i]["correct_identity_in_gallery"]]
+    result = {
+        "baseline_unassigned_on_correct_segment": len(unassigned_idx),
+        "with_correct_identity_in_gallery": len(eligible_idx),
+        "siglip_rank1": sum(baseline_rows[i]["correct_identity_rank_in_exported_top5"] == 1 for i in eligible_idx),
+        "siglip_top5": sum(baseline_rows[i]["correct_identity_rank_in_exported_top5"] is not None for i in eligible_idx),
     }
+    for prefix, v_rows in named.items():
+        if len(v_rows) != len(baseline_rows):
+            raise ValueError(f"{prefix}: mismatched row count in appearance comparison")
+        result[f"{prefix}_rank1"] = sum(
+            v_rows[i]["correct_identity_rank_in_exported_top5"] == 1 for i in eligible_idx
+        )
+        result[f"{prefix}_top5"] = sum(
+            v_rows[i]["correct_identity_rank_in_exported_top5"] is not None for i in eligible_idx
+        )
+    return result
 
 
 def run_m01(args, events, out):
@@ -521,8 +550,15 @@ def run_m01(args, events, out):
         cached_model = args.cached_ebqwen_run / "ebqwen"
         trace = json.loads((cached_model / "jersey_reads.json").read_text())
         saved_ebqwen = json.loads((cached_model / "gallery_report.json").read_text())
-        if not args.osnet_weights.is_file():
+        if args.osnet_weights and not args.osnet_weights.is_file():
             raise FileNotFoundError(f"Missing local OSNet-AIN weights: {args.osnet_weights}")
+        if args.kpr_checkpoint:
+            if not args.kpr_python.is_file():
+                raise FileNotFoundError(f"Missing KPR Python executable: {args.kpr_python}")
+            if not args.kpr_root.is_dir():
+                raise FileNotFoundError(f"Missing KPR repository directory: {args.kpr_root}")
+            if not args.kpr_checkpoint.is_file():
+                raise FileNotFoundError(f"Missing KPR checkpoint: {args.kpr_checkpoint}")
     if args.cached_link_run:
         link_runs = (p.parent for p in sorted(
             (args.cached_link_run / "link").glob("[0-9]*-[0-9]*/protocol.json")
@@ -578,9 +614,22 @@ def run_m01(args, events, out):
         atomic_json(out / "ebqwen" / "jersey_reads.json", trace)
     if args.cached_ebqwen_run:
         variants["ebqwen"] = gallery_with_cached_ebqwen(gallery, trace, saved_ebqwen)
-        osnet_cfg = replace(cfg.step4_reid, backend="osnet_ain", osnet_weights=str(args.osnet_weights.resolve()))
-        encoder = TrackletAppearanceExtractor(osnet_cfg, weights_dir=args.model_dir, device=args.device)
-        variants["ebqwen-osnet"] = gallery_with_osnet(variants["ebqwen"], encoder)
+        if args.osnet_weights:
+            osnet_cfg = replace(cfg.step4_reid, backend="osnet_ain", osnet_weights=str(args.osnet_weights.resolve()))
+            encoder = TrackletAppearanceExtractor(osnet_cfg, weights_dir=args.model_dir, device=args.device)
+            variants["ebqwen-osnet"] = gallery_with_osnet(variants["ebqwen"], encoder)
+        if args.kpr_checkpoint:
+            kpr_extractor = KPRSubprocessExtractor(
+                kpr_python=args.kpr_python,
+                kpr_root=args.kpr_root,
+                checkpoint_path=args.kpr_checkpoint,
+                top_k_frames=cfg.step4_reid.top_k_frames,
+                keypoint_conf_threshold=cfg.step1_clean.keypoint_conf_threshold,
+                device=args.device,
+            )
+            variants["ebqwen-kpr"], variants["ebqwen-kpr-kp"] = gallery_with_kpr(
+                variants["ebqwen"], kpr_extractor,
+            )
     for name, variant in variants.items():
         pipe.export_gallery_report(variant, out / name / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
@@ -627,12 +676,15 @@ def run_m01(args, events, out):
         ],
         **write_m01_scores(out, rows),
     }
+    ebqwen_variants = {"ebqwen-osnet", "ebqwen-kpr", "ebqwen-kpr-kp"}
     for name, key in (("ocr-assisted", "ocr_assistance_comparison"),
                       ("parseq-same-views", "parseq_same_views"),
                       ("ebqwen", "ebqwen_comparison"),
-                      ("ebqwen-osnet", "ebqwen_osnet_comparison")):
+                      ("ebqwen-osnet", "ebqwen_osnet_comparison"),
+                      ("ebqwen-kpr", "ebqwen_kpr_comparison"),
+                      ("ebqwen-kpr-kp", "ebqwen_kpr_keypoints_comparison")):
         if name in variants:
-            if name == "ebqwen-osnet":
+            if name in ebqwen_variants:
                 reference = variant_rows["ebqwen"]
             elif name == "ebqwen" and "parseq-same-views" in variants:
                 reference = variant_rows["parseq-same-views"]
@@ -641,8 +693,15 @@ def run_m01(args, events, out):
             summary[key] = compare_m01_scores(out / name, reference, variant_rows[name])
     if args.cached_ebqwen_run:
         summary["cached_ebqwen_run"] = str(args.cached_ebqwen_run.resolve())
+        extra = {}
+        if "ebqwen-kpr" in variant_rows:
+            extra["kpr"] = variant_rows["ebqwen-kpr"]
+        if "ebqwen-kpr-kp" in variant_rows:
+            extra["kpr_kp"] = variant_rows["ebqwen-kpr-kp"]
         summary["appearance_comparison"] = compare_appearance_ranks(
-            variant_rows["ebqwen"], variant_rows["ebqwen-osnet"],
+            variant_rows["ebqwen"],
+            variant_rows.get("ebqwen-osnet"),
+            **extra,
         )
     atomic_json(out / "m01_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
@@ -672,8 +731,11 @@ def main():
     parser.add_argument("--ebqwen-processor", type=Path,
                         help="Local Qwen2.5-VL-3B-Instruct processor files")
     parser.add_argument("--cached-ebqwen-run", type=Path,
-                        help="Freeze an EBQwen run's saved numbers for a SigLIP vs OSNet-AIN comparison")
+                        help="Freeze an EBQwen run's saved numbers for an appearance encoder comparison")
     parser.add_argument("--osnet-weights", type=Path, help="Local OSNet-AIN checkpoint")
+    parser.add_argument("--kpr-python", type=Path, help="Isolated KPR environment Python executable")
+    parser.add_argument("--kpr-root", type=Path, help="Local upstream KPR repository root")
+    parser.add_argument("--kpr-checkpoint", type=Path, help="Local KPR sports checkpoint (.pth.tar)")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
     parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
@@ -693,8 +755,12 @@ def main():
         parser.error("--replayed-links requires the original --cached-link-run and default --selection-policy")
     if (args.compare_ebqwen is None) != (args.ebqwen_processor is None):
         parser.error("--compare-ebqwen and --ebqwen-processor are used together")
-    if (args.cached_ebqwen_run is None) != (args.osnet_weights is None):
-        parser.error("--cached-ebqwen-run and --osnet-weights are used together")
+    kpr_flags = (args.kpr_python is not None, args.kpr_root is not None, args.kpr_checkpoint is not None)
+    if any(kpr_flags) and not all(kpr_flags):
+        parser.error("--kpr-python, --kpr-root, and --kpr-checkpoint are used together")
+    has_alt_encoder = args.osnet_weights is not None or args.kpr_checkpoint is not None
+    if (args.cached_ebqwen_run is not None) != has_alt_encoder:
+        parser.error("--cached-ebqwen-run requires --osnet-weights and/or --kpr-checkpoint")
     if args.cached_ebqwen_run and args.compare_ebqwen is not None:
         parser.error("Choose either new EBQwen inference or cached EBQwen reads")
     if args.compare_ebqwen is not None:
