@@ -203,8 +203,33 @@ def stronger_earlier_control(link):
     return max(eligible, key=lambda c: (c["score"], -c["track_id"]), default=None)
 
 
+def shooter_observations(track, begin, end, *, extension_end=None, max_tracking_gap_s=.25):
+    """Extend a shooter segment only along continuous observations of the same MOTIP track."""
+    selected = [obs for obs in track.observations if begin <= obs.frame_idx <= end]
+    if not selected or extension_end is None or extension_end <= end:
+        return selected
+
+    cuts = track.metadata.get("shot_cut_frames", ())
+    for obs in track.observations:
+        if not end < obs.frame_idx <= extension_end:
+            continue
+        prev = selected[-1]
+        if (obs.timestamp_s - prev.timestamp_s > max_tracking_gap_s + 1e-9
+                or any(prev.frame_idx < cut <= obs.frame_idx for cut in cuts)):
+            break
+        a, b = prev.bbox_xyxy, obs.bbox_xyxy
+        move = math.hypot((a[0] + a[2] - b[0] - b[2]) / 2,
+                          (a[1] + a[3] - b[1] - b[3]) / 2)
+        scale = max(1, math.hypot(a[2] - a[0], a[3] - a[1]))
+        if move / scale / (obs.frame_idx - prev.frame_idx) > 1.5:
+            break
+        selected.append(obs)
+    return selected
+
+
 def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops=True,
-                    selection_policy="upstream", segment_padding_s=.5):
+                    selection_policy="upstream", segment_policy="original", segment_padding_s=.5,
+                    max_tracking_gap_s=.25):
     """Translate original Link Player window tracks to the M01 source frame clock."""
     clip = event["event_id"]
     directory = run_dir / "events" / clip
@@ -250,14 +275,27 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
         crop_track_ids=frozenset({tid}),
     )
     # Keep full MOTIP box context for overlap and independent tracking evaluation.
-    scoped = [replace(t, observations=[o for o in t.observations if begin <= o.frame_idx <= end])
-              if t.is_target_scorer else t for t in tracks]
-    if any(not t.observations for t in scoped if t.is_target_scorer):
-        raise ValueError(f"{clip}: no MOTIP observations for the nominated shooter segment")
+    extension_end = None
+    if segment_policy == "through-rim":
+        rim = (candidate.get("ball_evidence") or {}).get("rim_anchor_source_s")
+        if isinstance(rim, (int, float)) and math.isfinite(rim) and peak is not None and rim >= peak:
+            extension_end = min(window_end - 1, math.ceil((rim + segment_padding_s) * fps))
+    scoped = []
+    for track in tracks:
+        if not track.is_target_scorer:
+            scoped.append(track)
+            continue
+        observations = shooter_observations(
+            track, begin, end, extension_end=extension_end, max_tracking_gap_s=max_tracking_gap_s,
+        )
+        if not observations:
+            raise ValueError(f"{clip}: no MOTIP observations for the nominated shooter segment")
+        link["reid_input_extended"] = observations[-1].frame_idx > end
+        scoped.append(replace(track, observations=observations))
     return link, tracks, scoped
 
 
-def score_clip(event, link, raw_tracks, gallery):
+def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
     clip = event["event_id"]
     gt_frame_count = len(_visible_boxes_near_goal(event))
     gt_scorable = gt_frame_count >= 3
@@ -271,6 +309,7 @@ def score_clip(event, link, raw_tracks, gallery):
     selected = next((t for t in gallery.tracklets.values()
                      if t.clip_id == clip and t.is_target_scorer), None)
     raw_selected = next((m[1] for m in matches if m[0] == link["shooter_track_id"]), None)
+    input_match = overlap(reid_input) if reid_input is not None else (None, 0, False)
     segment = overlap(selected) if selected is not None else (None, 0, False)
     decision = gallery.decisions.get(selected.track_uid) if selected is not None else None
     profile = gallery.profiles.get(decision.player_id) if decision else None
@@ -288,9 +327,14 @@ def score_clip(event, link, raw_tracks, gallery):
         link_diagnostics=json.dumps(link.get("diagnostics", []), ensure_ascii=False),
         link_track=link["shooter_track_id"],
         link_track_correct=bool(raw_selected and raw_selected[2]) if gt_scorable else None,
+        reid_input_correct=input_match[2] if gt_scorable else None,
+        reid_input_iou=input_match[0], reid_input_matched_frames=input_match[1],
         reid_track=selected.track_uid if selected else None, reid_segment_iou=segment[0],
         reid_segment_matched_frames=segment[1],
         reid_segment_correct=segment[2] if gt_scorable else None,
+        reid_input_extended=link.get("reid_input_extended", False),
+        reid_segment_start_frame=selected.start_frame if selected else None,
+        reid_segment_end_frame=selected.end_frame if selected else None,
         reid_status=decision.status if decision else None,
         reid_reason=decision.reason if decision else None,
         reid_appearance_distance=decision.best_distance if decision else None,
@@ -380,7 +424,9 @@ def run_m01(args, events, out):
                 found[clip] = load_link_event(
                     root, timeline, source, event, Path(scratch) / f"{clip}.jsonl",
                     selection_policy=args.selection_policy,
+                    segment_policy=args.segment_policy,
                     segment_padding_s=protocol["options"]["segment_padding_s"],
+                    max_tracking_gap_s=protocol["options"].get("tracking_gap_s", .25),
                 )
     if found.keys() != by_id.keys():
         raise ValueError("Missing Link Player events: " + ", ".join(sorted(by_id.keys() - found.keys())))
@@ -401,6 +447,7 @@ def run_m01(args, events, out):
     nominations = {clip: dict(
         upstream=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
+        reid_input_extended=link.get("reid_input_extended", False),
     ) for clip, (link, _, _) in found.items()}
     atomic_json(out / "m01_nominations.json", nominations)
 
@@ -417,15 +464,25 @@ def run_m01(args, events, out):
         if event["path"] != entry["path"]:
             raise ValueError(f"{clip}: the evaluation filename differs from the input file")
         evaluation_event = dict(event, nominal_goal_time_s=entry["goal_time_s"])
-        rows.append(score_clip(evaluation_event, *found[clip][:2], gallery))
+        link, raw_tracks, scoped = found[clip]
+        reid_input = next((track for track in scoped if track.is_target_scorer), None)
+        rows.append(score_clip(evaluation_event, link, raw_tracks, gallery, reid_input=reid_input))
         if alternative is not None:
-            assisted_rows.append(score_clip(evaluation_event, *found[clip][:2], alternative))
+            assisted_rows.append(score_clip(evaluation_event, link, raw_tracks, alternative, reid_input=reid_input))
     summary = {
         "selection_policy": args.selection_policy,
+        "segment_policy": args.segment_policy,
+        "extended_reid_inputs": sum(n["reid_input_extended"] for n in nominations.values()),
         "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
         "changed_nominations": sum(n["upstream"] != n["selected"] for n in nominations.values()),
         "correct_nominations_missing_matching_reid_segment": [
             r["clip"] for r in rows if r["link_track_correct"] and not r["reid_segment_correct"]
+        ],
+        "correct_nominations_missing_matching_reid_input": [
+            r["clip"] for r in rows if r["link_track_correct"] and not r["reid_input_correct"]
+        ],
+        "matching_reid_inputs_missing_final_segment": [
+            r["clip"] for r in rows if r["reid_input_correct"] and not r["reid_segment_correct"]
         ],
         **write_m01_scores(out, rows),
     }
@@ -459,6 +516,8 @@ def main():
                           help="Reuse saved Link Player inference without loading its models")
     parser.add_argument("--selection-policy", choices=("upstream", "stronger-earlier-control"),
                         default="upstream")
+    parser.add_argument("--segment-policy", choices=("original", "through-rim"), default="original",
+                        help="Optionally extend the scorer's continuous track to the inferred rim time and padding")
     parser.add_argument("--compare-ocr-assistance", action="store_true",
                         help="Compare OCR-assisted matching using the same extracted track evidence")
     parser.add_argument("--goal-hint", type=float, default=6.0,

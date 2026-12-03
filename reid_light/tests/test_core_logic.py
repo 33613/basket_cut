@@ -110,6 +110,27 @@ def test_m01_shadow_replay_uses_recovered_track_own_span(tmp_path):
     assert json.loads((folder / "link.json").read_text()) == link
 
 
+def test_m01_through_rim_keeps_same_continuous_track():
+    from cli.shot_m01 import shooter_observations
+
+    frames = (246, 250, 253, 256, 260, 270)
+    track = Tracklet("clip:T0001", "M01", "clip", 1, [
+        FrameObservation(f, f / 50, (10, 10, 30, 70)) for f in frames
+    ])
+    assert [o.frame_idx for o in shooter_observations(track, 245, 250)] == [246, 250]
+    extended = shooter_observations(track, 245, 250, extension_end=264)
+    assert [o.frame_idx for o in extended] == [246, 250, 253, 256, 260]
+    track.metadata["shot_cut_frames"] = (255,)
+    extended = shooter_observations(track, 245, 250, extension_end=264)
+    assert [o.frame_idx for o in extended] == [246, 250, 253]
+    track.metadata.clear()
+    extended = shooter_observations(track, 245, 250, extension_end=270, max_tracking_gap_s=.1)
+    assert [o.frame_idx for o in extended] == [246, 250, 253, 256, 260]
+    track.observations[3].bbox_xyxy = (410, 10, 430, 70)
+    extended = shooter_observations(track, 245, 250, extension_end=270)
+    assert [o.frame_idx for o in extended] == [246, 250, 253]
+
+
 def test_step1_overlap_and_id_switch_split():
     cleaner = TrackletCleaner(
         Step1CleanConfig(use_pose_keypoints=False, split_gap_frames=4, split_color_jump_threshold=0.20)
