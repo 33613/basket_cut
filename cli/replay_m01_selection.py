@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -13,6 +14,7 @@ from statistics import mean
 import subprocess
 import sys
 
+from reid_light.shot_mechanism import choose_shot_by_mechanism
 from reid_light.shot_selection import (
     FREE_THROW_LABEL,
     extend_ball_path_backward,
@@ -75,7 +77,7 @@ def gate_free_throw_action(ranked, reason, min_score):
 
 def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_backward_ball=False,
                free_throw_action_weight=None, compare_free_throw_local_ball=False,
-               free_throw_min_action_score=0., free_throw_action_thresholds=()):
+               free_throw_min_action_score=0., free_throw_action_thresholds=(), compare_shot_mechanisms=False):
     # Use the exact upstream checkout that produced the cache, without importing GPU models.
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
@@ -93,6 +95,7 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
     backward_handoff = {}
     free_throw_handoff = {}
     free_throw_local_handoff = {}
+    mechanism_handoff = {}
     for protocol_path in sorted((cache_dir / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         root = protocol_path.parent
         verify_cached_selector(root, upstream, revision)
@@ -159,6 +162,19 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                 tracks_sha256=sha256_file(event_dir / "tracks.jsonl"),
                 inferred_rim_time_s=inferred, link=shifted,
             )
+            if compare_shot_mechanisms:
+                candidate, mechanism = choose_shot_by_mechanism(shifted, tracks, ball, crossing)
+                alternative = shifted
+                if candidate is not None:
+                    span = track_segment(candidate, tracks, source["fps"], shifted_event, options)
+                    alternative = apply_release_flight(shifted, candidate, span, event["window_start_frame"],
+                                                       basis="verified_airborne_release")
+                mechanism_handoff[clip] = dict(handoff[clip], link=alternative, shot_mechanism=mechanism)
+                predictions[clip].update(
+                    shot_mechanism=alternative["shooter_track_id"], shot_mechanism_evidence=mechanism,
+                    shot_mechanism_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
+                    reanchored_review_ids=[c["track_id"] for c in shifted.get("review_candidates", [])],
+                )
             if free_throw_action_weight is not None:
                 ft_rows, class_peaks = free_throw_action_rows(
                     tracks, actions, shifted_event["goal_time_s"], event["window_start_frame"], source["fps"], options,
@@ -251,7 +267,8 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                     )
     if not predictions:
         raise ValueError("No saved Link Player events in the selected run")
-    return revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff, free_throw_local_handoff
+    return (revision, predictions, handoff, release_handoff, backward_handoff,
+            free_throw_handoff, free_throw_local_handoff, mechanism_handoff)
 
 
 def median_iou_sweep(clips, truth, strict_matches, predictions, variants):
@@ -313,6 +330,9 @@ def evaluate(predictions, evaluation_csv):
     compare_free_throw_local_ball = "free_throw_local_ball" in prediction_fields
     if compare_free_throw_local_ball:
         variants["free_throw_local_ball"] = "reanchored"
+    compare_shot_mechanisms = "shot_mechanism" in prediction_fields
+    if compare_shot_mechanisms:
+        variants["shot_mechanism"] = "reanchored"
     cohorts = {
         "all": scorable,
         "field_goals": [clip for clip in scorable if truth[clip]["action"] != "Free Throw"],
@@ -342,6 +362,13 @@ def evaluate(predictions, evaluation_csv):
                     bool(matched[c].intersection(predictions[c][f"{variant}_review_ids"][:3]))
                     for c in clips
                 )
+        if compare_shot_mechanisms:
+            changed = {c: predictions[c]["shot_mechanism_evidence"]["reason"] for c in source_clips
+                       if predictions[c]["shot_mechanism"] != predictions[c]["reanchored"]}
+            group["shot_mechanism"].update(
+                routes=dict(Counter(predictions[c]["shot_mechanism_evidence"]["mechanism"] for c in source_clips)),
+                changed_clips=changed,
+            )
         if compare_free_throw_actions:
             group["free_throw_actions"].update(
                 clips_with_supported_free_throw_action=[c for c in source_clips
@@ -427,6 +454,8 @@ def main():
                         help="Compare stationary rising launches to the reanchored five-tier baseline")
     parser.add_argument("--compare-backward-ball", action="store_true",
                         help="Compare rim-seeded backward association of cached RF-DETR detections")
+    parser.add_argument("--compare-shot-mechanisms", action="store_true",
+                        help="Compare verified airborne launches against the original near-rim and fallback selection")
     parser.add_argument("--compare-free-throw-actions", action="store_true",
                         help="Compare class-specific SlowFast action weighting on machine-detected free throws")
     parser.add_argument("--compare-free-throw-local-ball", action="store_true",
@@ -450,12 +479,14 @@ def main():
         parser.error("Replay reports must be outside the frozen Link Player run")
 
     ft_weight = args.free_throw_action_weight if args.compare_free_throw_actions or args.compare_free_throw_local_ball else None
-    revision, predictions, handoff, release_handoff, backward_handoff, free_throw_handoff, free_throw_local_handoff = run_replay(
+    (revision, predictions, handoff, release_handoff, backward_handoff,
+     free_throw_handoff, free_throw_local_handoff, mechanism_handoff) = run_replay(
         cache, args.upstream_repo.resolve(), compare_release_flight=args.compare_release_flight,
         compare_backward_ball=args.compare_backward_ball, free_throw_action_weight=ft_weight,
         compare_free_throw_local_ball=args.compare_free_throw_local_ball,
         free_throw_min_action_score=args.free_throw_min_action_score,
         free_throw_action_thresholds=tuple(sorted(set(args.sweep_free_throw_action_thresholds))),
+        compare_shot_mechanisms=args.compare_shot_mechanisms,
     )
     from pipeline.media import atomic_json
 
@@ -478,6 +509,11 @@ def main():
             schema_version=1, selection_policy="reanchored-free-throw-local-ball", upstream_commit=revision,
             free_throw_action_weight=ft_weight, free_throw_min_action_score=args.free_throw_min_action_score,
             events=free_throw_local_handoff,
+        ))
+    if mechanism_handoff:
+        atomic_json(out / "shot_mechanism_links.json", dict(
+            schema_version=1, selection_policy="reanchored-shot-mechanism", upstream_commit=revision,
+            events=mechanism_handoff,
         ))
     # Evaluation labels are read after all variants' nominations have been saved.
     audit = cache / "m01_audit.csv"

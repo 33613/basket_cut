@@ -200,6 +200,50 @@ def test_free_throw_score_floor_preserves_baseline_on_low_score_and_reports_all_
     assert report["0.6"] == dict(correct=0, gained=[], lost=[], changed_clips=[])
 
 
+def test_shot_mechanism_recovers_airborne_launch_and_preserves_supported_close_contact():
+    from types import SimpleNamespace
+
+    from reid_light.shot_mechanism import choose_shot_by_mechanism, projected_free_flight
+
+    fps, offset = 50, 200
+    points = []
+    rows = []
+    for frame in range(254, 303, 2):
+        t = frame / fps
+        elapsed = t - 5.08
+        x, y = 100 + 60 * elapsed, 205 - 450 * elapsed + 330 * elapsed ** 2
+        points.append((t, x, y))
+        rows.append(dict(source_timestamp_s=t, ball_track=dict(
+            ball_track_id=8, center_xy=(x, y), observed=True, confirmed=True,
+        )))
+
+    launcher = dict(track_id=4, peak_frame=254-offset, peak_source_time_s=5.08, score=.7,
+                    ball_evidence=dict(mode="separation_then_rim", ball_track_id=8,
+                                       contact_interval_source_s=[4.96, 5.08]))
+    close = dict(track_id=9, peak_frame=299-offset, peak_source_time_s=5.98, score=.8,
+                 ball_evidence=dict(mode="hand_to_rim_candidate", ball_track_id=8,
+                                    contact_interval_source_s=[5.56, 5.98]))
+    tracks = [SimpleNamespace(track_id=4, frame_idx=254-offset, bbox_xyxy=(80, 200, 120, 300))]
+    link = dict(shooter_track_id=9, candidates=[close], earlier_ball_controls=[launcher])
+    candidate, diagnostics = choose_shot_by_mechanism(link, tracks, rows, (6., 8))
+    assert candidate["track_id"] == 4
+    assert diagnostics["mechanism"] == "airborne"
+    assert diagnostics["reason"] == "airborne_launcher_overrides_flight_overlap"
+    assert link["shooter_track_id"] == 9
+
+    held_close = dict(close, role_evidence=dict(holder=dict(supported=True)))
+    candidate, diagnostics = choose_shot_by_mechanism(dict(link, candidates=[held_close]), tracks, rows, (6., 8))
+    assert candidate is None and diagnostics["mechanism"] == "uncertain"
+    candidate, diagnostics = choose_shot_by_mechanism(dict(link, earlier_ball_controls=[]), tracks, rows, (6., 8))
+    assert candidate is None and diagnostics["mechanism"] == "near_rim"
+
+    t, x, y = points[10]
+    points[10] = (t, x, y + 40)
+    assert projected_free_flight(points, 5.08, 6., 100.) is None
+    candidate, diagnostics = choose_shot_by_mechanism(dict(link, candidates=[]), tracks, [], None)
+    assert candidate is None and diagnostics["mechanism"] == "uncertain"
+
+
 def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
     from types import SimpleNamespace
 
