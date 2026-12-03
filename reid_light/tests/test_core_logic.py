@@ -156,6 +156,44 @@ def test_m01_shadow_replay_uses_recovered_track_own_span(tmp_path):
     assert json.loads((folder / "link.json").read_text()) == link
 
 
+def test_m01_reanchored_handoff_preserves_frozen_cache_and_uses_replay_span(tmp_path):
+    import json
+    import pytest
+
+    from cli.shot_m01 import load_link_event
+    from pipeline.media import sha256_file
+
+    clip = "M01_001"
+    folder = tmp_path / "events" / clip
+    folder.mkdir(parents=True)
+    link_path = folder / "link.json"
+    link_path.write_text(json.dumps(dict(shooter_track_id=7)))
+    tracks = folder / "tracks.jsonl"
+    tracks.write_text("".join(json.dumps(dict(track_id=0, frame_idx=f, bbox_xyxy=[5, 5, 30, 50])) + "\n"
+                              for f in range(80)))
+    timeline = dict(window_start_frame=100, window_end_frame_exclusive=180)
+    source = dict(fps=50., frame_count=200, sha256="video-fingerprint")
+    manifest = dict(
+        source_video_sha256=source["sha256"], window_start_frame=100, window_end_frame_exclusive=180,
+        original_link_sha256=sha256_file(link_path), tracks_sha256=sha256_file(tracks),
+        inferred_rim_time_s=3.08,
+        link=dict(event_id=clip, shooter_track_id=0,
+                  trajectory=dict(source_start_frame=140, source_end_frame_inclusive=160),
+                  review_candidates=[dict(track_id=0, peak_source_frame=143)]),
+    )
+
+    result, _, scoped = load_link_event(tmp_path, timeline, source, dict(event_id=clip),
+                                        tmp_path / "source.jsonl", decode_crops=False, replay=manifest)
+    assert result["shooter_track_id"] == 0
+    assert result["upstream_shooter_track_id"] == 7
+    assert scoped[0].start_frame == 140 and scoped[0].end_frame == 160
+    assert scoped[0].event_frame_idx == 143
+    assert json.loads(link_path.read_text())["shooter_track_id"] == 7
+    with pytest.raises(ValueError, match="does not match"):
+        load_link_event(tmp_path, timeline, dict(source, sha256="other-video"), dict(event_id=clip),
+                        tmp_path / "other.jsonl", decode_crops=False, replay=manifest)
+
+
 def test_m01_through_rim_keeps_same_continuous_track():
     from cli.shot_m01 import shooter_observations
 

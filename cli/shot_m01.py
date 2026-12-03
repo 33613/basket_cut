@@ -208,18 +208,31 @@ def shooter_observations(track, begin, end, *, extension_end=None, max_tracking_
 
 def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops=True,
                     selection_policy="upstream", segment_policy="original", segment_padding_s=.5,
-                    max_tracking_gap_s=.25):
+                    max_tracking_gap_s=.25, replay=None):
     """Translate original Link Player window tracks to the M01 source frame clock."""
     clip = event["event_id"]
     directory = run_dir / "events" / clip
     link = json.loads((directory / "link.json").read_text())
     upstream_tid = link["shooter_track_id"]
-    shadow = stronger_earlier_control(link) if selection_policy == "stronger-earlier-control" else None
-    tid = shadow["track_id"] if shadow is not None else upstream_tid
-    if tid is not None and (type(tid) is not int or tid < 0):
-        raise ValueError(f"{clip}: invalid shooter track ID {tid!r}")
     window_start = timeline["window_start_frame"]
     window_end = timeline["window_end_frame_exclusive"]
+    if replay is not None:
+        fingerprint = (
+            source_meta["sha256"], window_start, window_end,
+            sha256_file(directory / "link.json"), sha256_file(directory / "tracks.jsonl"),
+        )
+        replay_fingerprint = tuple(replay[k] for k in (
+            "source_video_sha256", "window_start_frame", "window_end_frame_exclusive",
+            "original_link_sha256", "tracks_sha256",
+        ))
+        if replay_fingerprint != fingerprint or replay["link"]["event_id"] != clip:
+            raise ValueError(f"{clip}: replay does not match the original video and Link Player cache")
+        link = dict(replay["link"], upstream_shooter_track_id=upstream_tid,
+                    inferred_rim_time_s=replay["inferred_rim_time_s"])
+    shadow = stronger_earlier_control(link) if selection_policy == "stronger-earlier-control" else None
+    tid = shadow["track_id"] if shadow is not None else link["shooter_track_id"]
+    if tid is not None and (type(tid) is not int or tid < 0):
+        raise ValueError(f"{clip}: invalid shooter track ID {tid!r}")
     fps = float(source_meta["fps"])
     with (directory / "tracks.jsonl").open() as source, dest.open("w") as target:
         for line in source:
@@ -232,6 +245,10 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
 
     if shadow is None:
         extent = link.get("trajectory") or {}
+        if replay is not None and tid is not None and (
+            "source_start_frame" not in extent or "source_end_frame_inclusive" not in extent
+        ):
+            raise ValueError(f"{clip}: replay nomination lacks a source-frame segment")
         begin = extent.get("source_start_frame", window_start)
         end = extent.get("source_end_frame_inclusive", window_end - 1)
         candidate = next((c for c in link.get("candidates", []) if c["track_id"] == tid), {})
@@ -247,7 +264,11 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
     if not window_start <= begin <= end < window_end:
         raise ValueError(f"{clip}: invalid shooter segment {begin}–{end}")
     peak = candidate.get("peak_source_time_s")
-    anchor = min(end, max(begin, round(peak * fps))) if peak is not None else (begin + end) // 2
+    proposal = (link.get("review_candidates") or [{}])[0] if replay is not None else {}
+    peak_frame = proposal.get("peak_source_frame") if proposal.get("track_id") == tid else None
+    if peak_frame is None:
+        peak_frame = round(peak * fps) if peak is not None else (begin + end) // 2
+    anchor = min(end, max(begin, peak_frame))
     tracks = load_motip_tracks_jsonl(
         dest, match_id="M01", clip_id=clip, scorer_track_id=tid, event_frame_idx=anchor,
         video_path=event["path"] if tid is not None and decode_crops else None,
@@ -299,6 +320,7 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
         clip=clip, action=event["action_label"], goal_frame=int(event["goal_frame"]),
         gt_visible_frames_near_goal=gt_frame_count, gt_scorable=gt_scorable,
         nominal_goal_time_s=event["nominal_goal_time_s"],
+        inferred_rim_time_s=link.get("inferred_rim_time_s"),
         gt_player_id=event["player_id"], expected=" #".join(expected),
         gt_motip_track=best[0] if best else None, motip_found=(best is not None) if gt_scorable else None,
         link_status=link["status"], link_method=link.get("attribution_method"),
@@ -417,6 +439,14 @@ def compare_m01_scores(out, rows, variant_rows):
 
 def run_m01(args, events, out):
     by_id = {e["event_id"]: e for e in events}
+    replay = None
+    if args.replayed_links:
+        manifest = json.loads(args.replayed_links.read_text())
+        if manifest.get("schema_version") != 1 or manifest.get("selection_policy") != "reanchored":
+            raise ValueError("Expected reanchored_links.json from cli.replay_m01_selection")
+        replay = manifest["events"]
+        if by_id.keys() - replay.keys():
+            raise ValueError("Replay does not contain every requested clip")
     cfg = load_config()
     configure_local_models(cfg, args.model_dir, None)
     if args.cached_link_run:
@@ -447,6 +477,7 @@ def run_m01(args, events, out):
                     segment_policy=args.segment_policy,
                     segment_padding_s=protocol["options"]["segment_padding_s"],
                     max_tracking_gap_s=protocol["options"].get("tracking_gap_s", .25),
+                    replay=replay[clip] if replay is not None else None,
                 )
     if found.keys() != by_id.keys():
         raise ValueError("Missing Link Player events: " + ", ".join(sorted(by_id.keys() - found.keys())))
@@ -476,6 +507,7 @@ def run_m01(args, events, out):
     nominations = {clip: dict(
         upstream=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
+        inferred_rim_time_s=link.get("inferred_rim_time_s"),
         reid_input_extended=link.get("reid_input_extended", False),
     ) for clip, (link, _, _) in found.items()}
     atomic_json(out / "m01_nominations.json", nominations)
@@ -499,7 +531,8 @@ def run_m01(args, events, out):
         for name, variant in variants.items():
             variant_rows[name].append(score_clip(evaluation_event, link, raw_tracks, variant, reid_input=reid_input))
     summary = {
-        "selection_policy": args.selection_policy,
+        "selection_policy": "reanchored" if replay is not None else args.selection_policy,
+        "replayed_links": str(args.replayed_links.resolve()) if args.replayed_links else None,
         "segment_policy": args.segment_policy,
         "extended_reid_inputs": sum(n["reid_input_extended"] for n in nominations.values()),
         "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
@@ -538,6 +571,8 @@ def main():
                           help="Reuse saved Link Player inference without loading its models")
     parser.add_argument("--selection-policy", choices=("upstream", "stronger-earlier-control"),
                         default="upstream")
+    parser.add_argument("--replayed-links", type=Path,
+                        help="Use nominations and their exact windows from offline rim re-anchoring")
     parser.add_argument("--segment-policy", choices=("original", "through-rim"), default="original",
                         help="Optionally extend the scorer's continuous track to the inferred rim time and padding")
     parser.add_argument("--compare-ocr-assistance", action="store_true",
@@ -561,6 +596,8 @@ def main():
         parser.error("--goal-hint must be finite and positive")
     if args.selection_policy != "upstream" and not args.cached_link_run:
         parser.error("Experimental selection requires --cached-link-run")
+    if args.replayed_links and (not args.cached_link_run or args.selection_policy != "upstream"):
+        parser.error("--replayed-links requires the original --cached-link-run and default --selection-policy")
     if (args.compare_ebqwen is None) != (args.ebqwen_processor is None):
         parser.error("--compare-ebqwen and --ebqwen-processor are used together")
     if args.compare_ebqwen is not None:

@@ -30,12 +30,14 @@ def run_replay(cache_dir, upstream):
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
     from contracts.tracks import load_tracks
+    from pipeline.media import sha256_file
     from pipeline.player_link.ball_evidence import rank_with_ball
     from pipeline.player_link.events import LinkOptions
     from pipeline.player_link.proposals import force_target
 
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
     predictions = {}
+    handoff = {}
     for protocol_path in sorted((cache_dir / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         root = protocol_path.parent
         verify_cached_selector(root, upstream, revision)
@@ -91,9 +93,17 @@ def run_replay(cache_dir, upstream):
                 reanchored=shifted["shooter_track_id"], combined=shadow(shifted),
                 original_basis=original["selection_basis"], reanchored_basis=shifted["selection_basis"],
             )
+            handoff[clip] = dict(
+                source_video_sha256=source["sha256"],
+                window_start_frame=event["window_start_frame"],
+                window_end_frame_exclusive=event["window_end_frame_exclusive"],
+                original_link_sha256=sha256_file(event_dir / "link.json"),
+                tracks_sha256=sha256_file(event_dir / "tracks.jsonl"),
+                inferred_rim_time_s=inferred, link=shifted,
+            )
     if not predictions:
         raise ValueError("No saved Link Player events in the selected run")
-    return revision, predictions
+    return revision, predictions, handoff
 
 
 def evaluate(predictions, evaluation_csv):
@@ -144,12 +154,16 @@ def main():
     if out.is_relative_to(cache):
         parser.error("Replay reports must be outside the frozen Link Player run")
 
-    revision, predictions = run_replay(cache, args.upstream_repo.resolve())
+    revision, predictions, handoff = run_replay(cache, args.upstream_repo.resolve())
+    from pipeline.media import atomic_json
+
     out.mkdir(parents=True, exist_ok=True)
-    (out / "predictions.json").write_text(json.dumps(predictions, indent=2) + "\n", encoding="utf-8")
+    atomic_json(out / "predictions.json", predictions)
+    atomic_json(out / "reanchored_links.json", dict(schema_version=1, selection_policy="reanchored",
+                                                  upstream_commit=revision, events=handoff))
     # Evaluation labels are read after all variants' nominations have been saved.
     summary = {"upstream_commit": revision, **evaluate(predictions, cache / "m01_audit.csv")}
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    atomic_json(out / "summary.json", summary)
     print(json.dumps(summary, indent=2), flush=True)
 
 
