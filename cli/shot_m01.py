@@ -22,6 +22,7 @@ from reid_light.config import load_config
 from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal, load_m01_events
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
+from reid_light.step5_matcher_gallery import MatchIdentityGallery
 
 
 def read_inputs(clips_dir, goal_hint):
@@ -292,6 +293,8 @@ def score_clip(event, link, raw_tracks, gallery):
         reid_segment_correct=segment[2] if gt_scorable else None,
         reid_status=decision.status if decision else None,
         reid_reason=decision.reason if decision else None,
+        reid_appearance_distance=decision.best_distance if decision else None,
+        reid_appearance_margin=decision.margin if decision else None,
         predicted=" #".join(predicted) if predicted else None,
         identity_assigned=predicted is not None,
         end_to_end_correct=(segment[2] and predicted == expected) if gt_scorable else None,
@@ -315,12 +318,37 @@ def summarize(rows):
         end_to_end_accuracy=correct / len(rows) if rows else None,
         end_to_end_accuracy_among_scorable=correct / len(scorable) if scorable else None,
         identity_accuracy_given_correct_segment=correct / segments if segments else None,
+        identity_assigned_on_correct_segment=assigned_on_correct_segment,
+        identity_unassigned_on_correct_segment=segments - assigned_on_correct_segment,
+        identity_wrong_on_correct_segment=assigned_on_correct_segment - correct,
         identity_precision_given_correct_segment_and_assignment=(
             correct / assigned_on_correct_segment if assigned_on_correct_segment else None
         ),
         end_to_end_precision_given_assignment=correct / assigned if assigned else None,
         link_methods=dict(Counter(r["link_method"] or "unspecified" for r in rows)),
     )
+
+
+def build_ocr_assisted_gallery(baseline):
+    """Rescore the same observations with the existing OCR agreement policy."""
+    alternative = MatchIdentityGallery(baseline.match_id, replace(baseline.cfg, use_ocr_assisted_reid=True))
+    alternative.resolve_all(
+        list(baseline.tracklets.values()), baseline.teams, baseline.numbers,
+        baseline.appearances, cannot_link=baseline.cannot_link,
+    )
+    return alternative
+
+
+def write_m01_scores(out, rows):
+    with (out / "m01_scores.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    return {
+        "all": summarize(rows),
+        "field_goals": summarize([r for r in rows if r["action"] != "Free Throw"]),
+        "free_throws": summarize([r for r in rows if r["action"] == "Free Throw"]),
+    }
 
 
 def run_m01(args, events, out):
@@ -364,6 +392,12 @@ def run_m01(args, events, out):
         "M01", {k: v[2] for k, v in found.items()}, scorers_only=True,
     )
     pipe.export_gallery_report(gallery, out / "gallery_report.json", scorer_clip_ids=by_id)
+    alternative = None
+    if args.compare_ocr_assistance:
+        alternative_out = out / "ocr-assisted"
+        alternative_out.mkdir(exist_ok=True)
+        alternative = build_ocr_assisted_gallery(gallery)
+        pipe.export_gallery_report(alternative, alternative_out / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
         upstream=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
@@ -377,24 +411,37 @@ def run_m01(args, events, out):
         raise ValueError("M01 annotations contain repeated event IDs")
     labels = {e["event_id"]: e for e in truth}
     rows = []
+    assisted_rows = []
     for clip, entry in by_id.items():
         event = labels[clip]
         if event["path"] != entry["path"]:
             raise ValueError(f"{clip}: the evaluation filename differs from the input file")
         evaluation_event = dict(event, nominal_goal_time_s=entry["goal_time_s"])
         rows.append(score_clip(evaluation_event, *found[clip][:2], gallery))
-    with (out / "m01_scores.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+        if alternative is not None:
+            assisted_rows.append(score_clip(evaluation_event, *found[clip][:2], alternative))
     summary = {
         "selection_policy": args.selection_policy,
         "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
         "changed_nominations": sum(n["upstream"] != n["selected"] for n in nominations.values()),
-        "all": summarize(rows),
-        "field_goals": summarize([r for r in rows if r["action"] != "Free Throw"]),
-        "free_throws": summarize([r for r in rows if r["action"] == "Free Throw"]),
+        "correct_nominations_missing_matching_reid_segment": [
+            r["clip"] for r in rows if r["link_track_correct"] and not r["reid_segment_correct"]
+        ],
+        **write_m01_scores(out, rows),
     }
+    if alternative is not None:
+        assisted_summary = write_m01_scores(alternative_out, assisted_rows)
+        paired = list(zip(rows, assisted_rows, strict=True))
+        assisted_summary["gained_correct"] = [
+            base["clip"] for base, assisted in paired
+            if assisted["end_to_end_correct"] is True and base["end_to_end_correct"] is False
+        ]
+        assisted_summary["lost_correct"] = [
+            base["clip"] for base, assisted in paired
+            if base["end_to_end_correct"] is True and assisted["end_to_end_correct"] is False
+        ]
+        atomic_json(alternative_out / "m01_summary.json", assisted_summary)
+        summary["ocr_assistance_comparison"] = assisted_summary
     atomic_json(out / "m01_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
@@ -412,6 +459,8 @@ def main():
                           help="Reuse saved Link Player inference without loading its models")
     parser.add_argument("--selection-policy", choices=("upstream", "stronger-earlier-control"),
                         default="upstream")
+    parser.add_argument("--compare-ocr-assistance", action="store_true",
+                        help="Compare OCR-assisted matching using the same extracted track evidence")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
     parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))

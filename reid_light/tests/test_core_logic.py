@@ -435,6 +435,7 @@ def test_release_pose_only_vetoes_repeated_visible_low_wrists():
 
 
 def test_verified_reference_and_weak_ocr_open_an_additional_assignment_path():
+    from cli.shot_m01 import build_ocr_assisted_gallery
     from reid_light.schemas import FrameNumberReading
     from unittest.mock import patch
 
@@ -467,6 +468,12 @@ def test_verified_reference_and_weak_ocr_open_an_additional_assignment_path():
         g.cfg.use_ocr_assisted_reid = False
         numbers["query"] = hint("8")
         assert g.resolve_all(tracks, team, numbers, embeddings, verified_track_uids=ground)["query"].status == "pending_review"
+        g.resolve_all(tracks, team, numbers, embeddings)
+        assisted = build_ocr_assisted_gallery(g)
+        assert assisted.decisions["query"].reason == "agreeing_ocr_and_appearance"
+        assert assisted.decisions["query"].jersey_number == "8"
+        assert g.decisions["query"].status == "pending_review"
+        assert not g.cfg.use_ocr_assisted_reid
 
 
 def test_multiclip_reid_needs_two_distinct_verified_reference_clips():
