@@ -71,6 +71,45 @@ def test_m01_audit_separates_unscorable_tracks_and_wrong_selection():
     assert result["selection_reason"] == "gt_track_exported_in_candidates_but_not_selected"
 
 
+def test_m01_shadow_replay_uses_recovered_track_own_span(tmp_path):
+    import json
+
+    from cli.shot_m01 import load_link_event
+
+    def candidate(tid, score, start, end, ball=9):
+        return dict(track_id=tid, score=score, peak_source_time_s=end,
+                    action_interval_source_s=[start, end],
+                    ball_evidence=dict(ball_track_id=ball, rim_anchor_source_s=6.0,
+                                       control_interval_source_s=[start, end]))
+
+    link = dict(shooter_track_id=1, status="candidate", selection_basis="selected_target",
+                trajectory=dict(source_start_frame=275, source_end_frame_inclusive=325),
+                candidates=[candidate(1, .6, 5.5, 6.0)],
+                earlier_ball_controls=[candidate(2, .8, 4.5, 5.0),
+                                       candidate(3, .99, 4.5, 5.0, ball=8)])
+    folder = tmp_path / "events" / "M01_001"
+    folder.mkdir(parents=True)
+    (folder / "link.json").write_text(json.dumps(link))
+    rows = [dict(track_id=tid, frame_idx=f - 100, bbox_xyxy=[10, 10, 30, 70])
+            for tid in (1, 2, 3) for f in (200, 225, 250, 275, 300, 325)]
+    (folder / "tracks.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    timeline = dict(window_start_frame=100, window_end_frame_exclusive=350)
+    source = dict(fps=50., frame_count=450)
+    event = dict(event_id="M01_001")
+
+    variant, raw, scoped = load_link_event(
+        tmp_path, timeline, source, event, tmp_path / "source.jsonl", decode_crops=False,
+        selection_policy="stronger-earlier-control",
+    )
+    assert variant["shooter_track_id"] == 2
+    assert variant["upstream_shooter_track_id"] == 1
+    picked = next(t for t in scoped if t.is_target_scorer)
+    assert [o.frame_idx for o in picked.observations] == [225, 250, 275]
+    assert picked.event_frame_idx == 250
+    assert any(t.raw_track_id == 2 and len(t.observations) == 6 for t in raw)
+    assert json.loads((folder / "link.json").read_text()) == link
+
+
 def test_step1_overlap_and_id_switch_split():
     cleaner = TrackletCleaner(
         Step1CleanConfig(use_pose_keypoints=False, split_gap_frames=4, split_color_jump_threshold=0.20)

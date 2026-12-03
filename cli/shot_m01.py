@@ -178,12 +178,39 @@ print(json.dumps(dict(motip=str(settings.motip_checkpoint), action=str(settings.
         yield handoff
 
 
-def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops=True):
+def stronger_earlier_control(link):
+    """Find a stronger removed candidate on the selected ball path using cached evidence alone."""
+    original = link["shooter_track_id"]
+    chosen = next((c for c in link.get("candidates", [])
+                   if c.get("track_id") == original and c.get("ball_evidence")), None)
+    if chosen is None:
+        return None
+    ball = chosen["ball_evidence"]
+    path, rim = ball.get("ball_track_id"), ball.get("rim_anchor_source_s")
+    control, score = ball.get("control_interval_source_s"), chosen.get("score")
+    if path is None or rim is None or not control or score is None:
+        return None
+
+    eligible = []
+    for candidate in link.get("earlier_ball_controls", []):
+        evidence = candidate.get("ball_evidence") or {}
+        interval, value = candidate.get("action_interval_source_s"), candidate.get("score")
+        if (evidence.get("ball_track_id") == path and evidence.get("rim_anchor_source_s") == rim
+                and interval and control[0] > interval[-1] + .025
+                and value is not None and value > score):
+            eligible.append(candidate)
+    return max(eligible, key=lambda c: (c["score"], -c["track_id"]), default=None)
+
+
+def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops=True,
+                    selection_policy="upstream", segment_padding_s=.5):
     """Translate original Link Player window tracks to the M01 source frame clock."""
     clip = event["event_id"]
     directory = run_dir / "events" / clip
     link = json.loads((directory / "link.json").read_text())
-    tid = link["shooter_track_id"]
+    upstream_tid = link["shooter_track_id"]
+    shadow = stronger_earlier_control(link) if selection_policy == "stronger-earlier-control" else None
+    tid = shadow["track_id"] if shadow is not None else upstream_tid
     if tid is not None and (type(tid) is not int or tid < 0):
         raise ValueError(f"{clip}: invalid shooter track ID {tid!r}")
     window_start = timeline["window_start_frame"]
@@ -198,12 +225,22 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
             row.update(video_id=clip, frame_idx=frame, timestamp_s=frame / fps)
             target.write(json.dumps(row) + "\n")
 
-    extent = link.get("trajectory") or {}
-    begin = extent.get("source_start_frame", window_start)
-    end = extent.get("source_end_frame_inclusive", window_end - 1)
+    if shadow is None:
+        extent = link.get("trajectory") or {}
+        begin = extent.get("source_start_frame", window_start)
+        end = extent.get("source_end_frame_inclusive", window_end - 1)
+        candidate = next((c for c in link.get("candidates", []) if c["track_id"] == tid), {})
+    else:
+        # The old trajectory belongs to the old shooter. Scope the new track to its
+        # own touch/release interval and the configured post-release padding.
+        start_s, end_s = shadow["action_interval_source_s"]
+        begin = max(window_start, math.floor(start_s * fps + 1e-6))
+        end = min(window_end - 1, math.ceil((end_s + segment_padding_s) * fps))
+        candidate = shadow
+        link = dict(link, upstream_shooter_track_id=upstream_tid, shooter_track_id=tid,
+                    selection_basis="stronger_earlier_control")
     if not window_start <= begin <= end < window_end:
         raise ValueError(f"{clip}: invalid shooter segment {begin}–{end}")
-    candidate = next((c for c in link.get("candidates", []) if c["track_id"] == tid), {})
     peak = candidate.get("peak_source_time_s")
     anchor = min(end, max(begin, round(peak * fps))) if peak is not None else (begin + end) // 2
     tracks = load_motip_tracks_jsonl(
@@ -246,6 +283,7 @@ def score_clip(event, link, raw_tracks, gallery):
         gt_motip_track=best[0] if best else None, motip_found=(best is not None) if gt_scorable else None,
         link_status=link["status"], link_method=link.get("attribution_method"),
         selection_basis=link.get("selection_basis"),
+        upstream_link_track=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
         link_diagnostics=json.dumps(link.get("diagnostics", []), ensure_ascii=False),
         link_track=link["shooter_track_id"],
         link_track_correct=bool(raw_selected and raw_selected[2]) if gt_scorable else None,
@@ -289,9 +327,15 @@ def run_m01(args, events, out):
     by_id = {e["event_id"]: e for e in events}
     cfg = load_config()
     configure_local_models(cfg, args.model_dir, None)
+    if args.cached_link_run:
+        link_runs = (p.parent for p in sorted(
+            (args.cached_link_run / "link").glob("[0-9]*-[0-9]*/protocol.json")
+        ))
+    else:
+        link_runs = run_link_player(args, events, out)
     found = {}
     with TemporaryDirectory(prefix="shot-input-", dir=out) as scratch:
-        for root in run_link_player(args, events, out):
+        for root in link_runs:
             protocol = json.loads((root / "protocol.json").read_text())
             for timeline in protocol["events"]:
                 clip = timeline["event_id"]
@@ -300,10 +344,16 @@ def run_m01(args, events, out):
                 if clip in found:
                     raise ValueError(f"Duplicate Link Player event: {clip}")
                 event = by_id[clip]
+                if float(timeline["goal_time_s"]) != event["goal_time_s"]:
+                    raise ValueError(f"{clip}: cached goal hint differs from the requested hint")
                 source = protocol["sources"][timeline["video_id"]]
                 if source["sha256"] != sha256_file(event["path"]):
                     raise ValueError(f"{clip}: Link Player source differs from the M01 video")
-                found[clip] = load_link_event(root, timeline, source, event, Path(scratch) / f"{clip}.jsonl")
+                found[clip] = load_link_event(
+                    root, timeline, source, event, Path(scratch) / f"{clip}.jsonl",
+                    selection_policy=args.selection_policy,
+                    segment_padding_s=protocol["options"]["segment_padding_s"],
+                )
     if found.keys() != by_id.keys():
         raise ValueError("Missing Link Player events: " + ", ".join(sorted(by_id.keys() - found.keys())))
 
@@ -314,6 +364,11 @@ def run_m01(args, events, out):
         "M01", {k: v[2] for k, v in found.items()}, scorers_only=True,
     )
     pipe.export_gallery_report(gallery, out / "gallery_report.json", scorer_clip_ids=by_id)
+    nominations = {clip: dict(
+        upstream=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
+        selected=link["shooter_track_id"], basis=link.get("selection_basis"),
+    ) for clip, (link, _, _) in found.items()}
+    atomic_json(out / "m01_nominations.json", nominations)
 
     # Open evaluation labels only after the predictions have been written.
     data = args.data_dir.resolve()
@@ -333,6 +388,9 @@ def run_m01(args, events, out):
         writer.writeheader()
         writer.writerows(rows)
     summary = {
+        "selection_policy": args.selection_policy,
+        "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
+        "changed_nominations": sum(n["upstream"] != n["selected"] for n in nominations.values()),
         "all": summarize(rows),
         "field_goals": summarize([r for r in rows if r["action"] != "Free Throw"]),
         "free_throws": summarize([r for r in rows if r["action"] == "Free Throw"]),
@@ -348,7 +406,12 @@ def main():
     parser.add_argument("--data-dir", required=True, type=Path)
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--upstream-repo", required=True, type=Path)
+    upstream = parser.add_mutually_exclusive_group(required=True)
+    upstream.add_argument("--upstream-repo", type=Path)
+    upstream.add_argument("--cached-link-run", type=Path,
+                          help="Reuse saved Link Player inference without loading its models")
+    parser.add_argument("--selection-policy", choices=("upstream", "stronger-earlier-control"),
+                        default="upstream")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
     parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
@@ -362,10 +425,14 @@ def main():
         parser.error("--batch-size and --limit must be positive")
     if not math.isfinite(args.goal_hint) or args.goal_hint <= 0:
         parser.error("--goal-hint must be finite and positive")
+    if args.selection_policy != "upstream" and not args.cached_link_run:
+        parser.error("Experimental selection requires --cached-link-run")
 
     data = args.data_dir.resolve()
     events = read_inputs(data / "clips/M01", args.goal_hint)
     out = args.output_dir.resolve()
+    if args.cached_link_run and out.is_relative_to(args.cached_link_run.resolve()):
+        parser.error("Replay output must be outside the original Link Player run")
     out.mkdir(parents=True, exist_ok=True)
     with (out / ".run.lock").open("a") as lock:
         try:
