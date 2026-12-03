@@ -66,8 +66,16 @@ def replay_backward_ball(tracks, ball, crossing, window_start, source, original_
     return ranked, reason, sorted(recovered)
 
 
+def gate_free_throw_action(ranked, reason, min_score):
+    """Apply an absolute SlowFast score floor to the corroborated winner."""
+    if reason == "supported_free_throw_action" and ranked[0]["free_throw_action_score"] < min_score:
+        return "below_free_throw_action_threshold"
+    return reason
+
+
 def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_backward_ball=False,
-               free_throw_action_weight=None, compare_free_throw_local_ball=False):
+               free_throw_action_weight=None, compare_free_throw_local_ball=False,
+               free_throw_min_action_score=0., free_throw_action_thresholds=()):
     # Use the exact upstream checkout that produced the cache, without importing GPU models.
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
@@ -182,6 +190,8 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                         shifted, ft_candidates, local_support,
                         action_weight=free_throw_action_weight, min_margin=options.min_margin,
                     )
+                    ungated_reason = local_reason
+                    local_reason = gate_free_throw_action(local_ranked, local_reason, free_throw_min_action_score)
                     alternative = shifted
                     if local_reason == "supported_free_throw_action" and local_ranked[0]["track_id"] != shifted["shooter_track_id"]:
                         span = track_segment(local_ranked[0], tracks, source["fps"], shifted_event, options)
@@ -193,6 +203,13 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_bac
                         free_throw_local_ball_support=local_support, free_throw_local_ball_candidates=local_ranked[:5],
                         free_throw_local_ball_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
                     )
+                    if free_throw_action_thresholds:
+                        predictions[clip]["free_throw_action_threshold_nominations"] = {
+                            str(threshold): local_ranked[0]["track_id"] if gate_free_throw_action(
+                                local_ranked, ungated_reason, threshold,
+                            ) == "supported_free_throw_action" else shifted["shooter_track_id"]
+                            for threshold in free_throw_action_thresholds
+                        }
             if compare_release_flight or compare_backward_ball:
                 ranked, reason = stationary_release_flight(
                     tracks, ball, crossing, event["window_start_frame"], source["fps"],
@@ -256,6 +273,20 @@ def median_iou_sweep(clips, truth, strict_matches, predictions, variants):
                                      for c in clips if matches[c] - strict_matches[c]},
             top1_correct={variant: sum(predictions[c][variant] in matches[c] for c in clips)
                           for variant in variants},
+        )
+    return report
+
+
+def summarize_free_throw_thresholds(predictions, source_clips, matched):
+    thresholds = next(iter(predictions.values()))["free_throw_action_threshold_nominations"]
+    baseline = {c for c in source_clips if predictions[c]["reanchored"] in matched.get(c, ())}
+    report = {}
+    for threshold in thresholds:
+        selected = {c: predictions[c]["free_throw_action_threshold_nominations"][threshold] for c in source_clips}
+        correct = {c for c, tid in selected.items() if tid in matched.get(c, ())}
+        report[threshold] = dict(
+            correct=len(correct), gained=sorted(correct - baseline), lost=sorted(baseline - correct),
+            changed_clips=sorted(c for c, tid in selected.items() if tid != predictions[c]["reanchored"]),
         )
     return report
 
@@ -332,6 +363,8 @@ def evaluate(predictions, evaluation_csv):
                 }
         if all("supported_raw_track_median_ious" in row for row in truth.values()):
             group["median_iou_sweep"] = median_iou_sweep(clips, truth, matched, predictions, variants)
+        if "free_throw_action_threshold_nominations" in prediction_fields:
+            group["free_throw_action_threshold_sweep"] = summarize_free_throw_thresholds(predictions, source_clips, matched)
         if name == "free_throws" and compare_release_flight:
             group["case_diagnostics"] = {
                 c: dict(
@@ -372,8 +405,11 @@ def free_throw_case_diagnostics(prediction, matched):
     )
     if "free_throw_local_ball" in prediction:
         support = prediction["free_throw_local_ball_support"]
+        ranked = prediction["free_throw_local_ball_candidates"]
         result["local_ball"] = dict(
             selected_track=prediction["free_throw_local_ball"], reason=prediction["free_throw_local_ball_reason"],
+            top_candidate_track=ranked[0]["track_id"] if ranked else None,
+            top_candidate_free_throw_score=ranked[0]["free_throw_action_score"] if ranked else None,
             confirmed_tracks=[item["track_id"] for item in support if item["support_frames"]],
             matching_track_support=[item for item in support if item["track_id"] in matched],
         )
@@ -397,9 +433,17 @@ def main():
                         help="Also require repeated actor-local RF-DETR ball detections and preserve strong ball selections")
     parser.add_argument("--free-throw-action-weight", default=.60, type=float,
                         help="SlowFast weight for the free-throw comparison, with the remainder for the ball score")
+    parser.add_argument("--free-throw-min-action-score", default=0., type=float,
+                        help="Minimum multi-frame SlowFast free-throw score for a locally corroborated override")
+    parser.add_argument("--sweep-free-throw-action-thresholds", nargs="+", type=float, default=[],
+                        help="Score floors to compare on the same frozen candidates without reranking")
     args = parser.parse_args()
     if not 0 < args.free_throw_action_weight <= 1:
         parser.error("--free-throw-action-weight must be in (0, 1]")
+    if not all(0 <= value <= 1 for value in [args.free_throw_min_action_score, *args.sweep_free_throw_action_thresholds]):
+        parser.error("Free-throw score thresholds must be in [0, 1]")
+    if (args.free_throw_min_action_score or args.sweep_free_throw_action_thresholds) and not args.compare_free_throw_local_ball:
+        parser.error("Free-throw score thresholds require --compare-free-throw-local-ball")
     cache = args.cached_link_run.resolve()
     out = args.output_dir.resolve()
     if out.is_relative_to(cache):
@@ -410,6 +454,8 @@ def main():
         cache, args.upstream_repo.resolve(), compare_release_flight=args.compare_release_flight,
         compare_backward_ball=args.compare_backward_ball, free_throw_action_weight=ft_weight,
         compare_free_throw_local_ball=args.compare_free_throw_local_ball,
+        free_throw_min_action_score=args.free_throw_min_action_score,
+        free_throw_action_thresholds=tuple(sorted(set(args.sweep_free_throw_action_thresholds))),
     )
     from pipeline.media import atomic_json
 
@@ -430,7 +476,8 @@ def main():
     if free_throw_local_handoff:
         atomic_json(out / "free_throw_local_ball_links.json", dict(
             schema_version=1, selection_policy="reanchored-free-throw-local-ball", upstream_commit=revision,
-            free_throw_action_weight=ft_weight, events=free_throw_local_handoff,
+            free_throw_action_weight=ft_weight, free_throw_min_action_score=args.free_throw_min_action_score,
+            events=free_throw_local_handoff,
         ))
     # Evaluation labels are read after all variants' nominations have been saved.
     audit = cache / "m01_audit.csv"
@@ -443,6 +490,8 @@ def main():
     summary = {"upstream_commit": revision, **evaluate(predictions, audit)}
     if ft_weight is not None:
         summary["free_throw_action_weight"] = ft_weight
+    if args.compare_free_throw_local_ball:
+        summary["free_throw_min_action_score"] = args.free_throw_min_action_score
     atomic_json(out / "summary.json", summary)
     print(json.dumps(summary, indent=2), flush=True)
 

@@ -180,6 +180,26 @@ def test_free_throw_local_ball_requires_distinct_observations_and_protects_stron
     assert isolated[1]["local_ball_frames"] == [235] and isolated[1]["support_frames"] == []
 
 
+def test_free_throw_score_floor_preserves_baseline_on_low_score_and_reports_all_changes():
+    from cli.replay_m01_selection import gate_free_throw_action, summarize_free_throw_thresholds
+
+    ranked = [dict(track_id=4, free_throw_action_score=.55)]
+    supported = "supported_free_throw_action"
+    assert gate_free_throw_action(ranked, supported, .55) == supported
+    assert gate_free_throw_action(ranked, supported, .60) == "below_free_throw_action_threshold"
+    assert gate_free_throw_action([], "protected_ball_selection", .60) == "protected_ball_selection"
+
+    predictions = {
+        "wrong_to_correct": dict(reanchored=1, free_throw_action_threshold_nominations={"0.55": 4, "0.6": 1}),
+        "wrong_to_wrong": dict(reanchored=2, free_throw_action_threshold_nominations={"0.55": 3, "0.6": 2}),
+        "unscorable": dict(reanchored=2, free_throw_action_threshold_nominations={"0.55": 3, "0.6": 2}),
+    }
+    report = summarize_free_throw_thresholds(predictions, list(predictions), {"wrong_to_correct": {4}, "wrong_to_wrong": {5}})
+    assert report["0.55"] == dict(correct=1, gained=["wrong_to_correct"], lost=[],
+                                  changed_clips=["unscorable", "wrong_to_correct", "wrong_to_wrong"])
+    assert report["0.6"] == dict(correct=0, gained=[], lost=[], changed_clips=[])
+
+
 def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
     from types import SimpleNamespace
 
