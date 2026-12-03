@@ -244,6 +244,42 @@ def test_shot_mechanism_recovers_airborne_launch_and_preserves_supported_close_c
     assert candidate is None and diagnostics["mechanism"] == "uncertain"
 
 
+def test_raw_shot_contacts_cover_earlier_and_near_rim_actions_before_ranking():
+    from types import SimpleNamespace
+
+    from reid_light.shot_contact import (
+        choose_contact_backed_shooter, collect_raw_shot_contacts, contact_backed_action_rows,
+    )
+
+    fps, offset = 50, 200
+    tracks, balls = [], {}
+    for tid, x, frames in ((4, 100, (230, 232, 234)), (9, 240, (283, 285, 287)), (12, 300, (283, 285, 287))):
+        for frame in frames:
+            tracks.append(SimpleNamespace(track_id=tid, frame_idx=frame-offset, det_score=.9,
+                                          bbox_xyxy=(x-20, 200, x+20, 300)))
+            row = balls.setdefault(frame, dict(source_frame_idx=frame, source_timestamp_s=frame/fps,
+                                               detections=[], rims=[dict(bbox_xyxy=(230, 197, 250, 210))]))
+            row["detections"].append(dict(label="ball", score=.9, bbox_xyxy=(x-2, 203, x+2, 207)))
+    contacts = collect_raw_shot_contacts(tracks, balls.values(), 6., offset, ball_threshold=.15)
+    assert [(c["track_id"], c["route"]) for c in contacts] == [(4, "earlier_contact"), (9, "near_rim")]
+    actions = [dict(track_id=4, frame_idx=32), dict(track_id=9, frame_idx=83), dict(track_id=12, frame_idx=87),
+               dict(track_id=4, frame_idx=51, temporal_padding=True)]
+    assert contact_backed_action_rows(actions, contacts, offset, fps) == actions[:2]
+
+    early = dict(track_id=4, peak_source_time_s=4.64, score=.80)
+    close = dict(track_id=9, peak_source_time_s=5.66, score=.60)
+    weak = dict(shooter_track_id=12, selection_basis="action_reference", candidates=[])
+    chosen, reason = choose_contact_backed_shooter(weak, contacts, [early, close], offset, min_margin=.10)
+    assert reason == "contact_backed_action" and chosen["peak_frame"] == 34
+    assert chosen["local_contact"]["source_frames"] == [230, 232, 234]
+    assert weak["shooter_track_id"] == 12
+
+    strong = dict(weak, selection_basis="selected_target", candidates=[dict(track_id=12, ball_evidence={"mode": "x"})])
+    assert choose_contact_backed_shooter(strong, contacts, [early], offset, min_margin=.10) == (
+        None, "protected_ball_selection",
+    )
+
+
 def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a_tie():
     from types import SimpleNamespace
 
