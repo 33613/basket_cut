@@ -7,23 +7,26 @@ import ast
 import csv
 import hashlib
 import json
+from math import hypot
 from pathlib import Path
 from statistics import mean
 import subprocess
 import sys
 
-from reid_light.shot_selection import rim_crossing_path, stationary_release_flight, stronger_earlier_control
+from reid_light.shot_selection import (
+    extend_ball_path_backward, rim_crossing_path, stationary_release_flight, stronger_earlier_control,
+)
 
 
-def apply_release_flight(link, candidate, trajectory, window_start):
+def apply_release_flight(link, candidate, trajectory, window_start, *, basis="stationary_release_flight"):
     tid = candidate["track_id"]
     proposal = dict(candidate, track_uid=f"{link['event_id']}:T{tid:04d}",
                     peak_source_frame=window_start + candidate["peak_frame"], trajectory=trajectory,
-                    basis="stationary_release_flight", verified=False)
+                    basis=basis, verified=False)
     candidates = [c for c in link.get("candidates", []) if c["track_id"] != tid]
     review = [c for c in link.get("review_candidates", []) if c["track_id"] != tid]
     return dict(link, shooter_track_id=tid, track_uid=proposal["track_uid"], status="candidate",
-                selection_basis="stationary_release_flight", trajectory=trajectory,
+                selection_basis=basis, trajectory=trajectory,
                 candidate_track_id=tid, candidate_basis=proposal["basis"], candidate_trajectory=trajectory,
                 candidates=[proposal, *candidates[:4]], review_candidates=[proposal, *review[:4]])
 
@@ -38,7 +41,24 @@ def verify_cached_selector(cache, upstream, revision):
             raise ValueError(f"{filename}: checkout differs from the selector used by the cache")
 
 
-def run_replay(cache_dir, upstream, *, compare_release_flight=False):
+def replay_backward_ball(tracks, ball, crossing, window_start, source, original_reason, *, ball_threshold):
+    if original_reason not in {"no_supported_stationary_launch", "rim_path_does_not_reach_release_window"}:
+        return [], "existing_path_unchanged", []
+    recovered = extend_ball_path_backward(ball, crossing, hypot(source["width"], source["height"]), ball_threshold)
+    if not recovered:
+        return [], "no_recoverable_prefix", []
+
+    repaired = [dict(row, ball_track=recovered[row["source_frame_idx"]])
+                if row["source_frame_idx"] in recovered else row for row in ball]
+    ranked, reason = stationary_release_flight(tracks, repaired, crossing, window_start, source["fps"])
+    if reason == "unique_stationary_launch":
+        start, end = ranked[0]["action_interval_source_s"]
+        if not any(start - 1e-6 <= frame / source["fps"] <= end + 1e-6 for frame in recovered):
+            reason = "chosen_launch_does_not_use_recovered_frames"
+    return ranked, reason, sorted(recovered)
+
+
+def run_replay(cache_dir, upstream, *, compare_release_flight=False, compare_backward_ball=False):
     # Use the exact upstream checkout that produced the cache, without importing GPU models.
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
@@ -53,6 +73,7 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False):
     predictions = {}
     handoff = {}
     release_handoff = {}
+    backward_handoff = {}
     for protocol_path in sorted((cache_dir / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         root = protocol_path.parent
         verify_cached_selector(root, upstream, revision)
@@ -119,7 +140,7 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False):
                 tracks_sha256=sha256_file(event_dir / "tracks.jsonl"),
                 inferred_rim_time_s=inferred, link=shifted,
             )
-            if compare_release_flight:
+            if compare_release_flight or compare_backward_ball:
                 ranked, reason = stationary_release_flight(
                     tracks, ball, crossing, event["window_start_frame"], source["fps"],
                 )
@@ -141,9 +162,26 @@ def run_replay(cache_dir, upstream, *, compare_release_flight=False):
                     }),
                     reanchored_earlier_controls=sorted({c["track_id"] for c in shifted.get("earlier_ball_controls", [])}),
                 )
+                if compare_backward_ball:
+                    ball_options = json.loads((event_dir / "ball/summary.json").read_text())["options"]
+                    backward, backward_reason, frames = replay_backward_ball(
+                        tracks, ball, crossing, event["window_start_frame"], source, reason,
+                        ball_threshold=ball_options["ball_threshold"],
+                    )
+                    alternative = shifted
+                    if backward_reason == "unique_stationary_launch" and backward[0]["track_id"] != shifted["shooter_track_id"]:
+                        span = track_segment(backward[0], tracks, source["fps"], shifted_event, options)
+                        alternative = apply_release_flight(shifted, backward[0], span, event["window_start_frame"],
+                                                           basis="backward_ball_release")
+                    backward_handoff[clip] = dict(handoff[clip], link=alternative)
+                    predictions[clip].update(
+                        backward_ball=alternative["shooter_track_id"], backward_ball_reason=backward_reason,
+                        backward_ball_candidates=backward[:5], backward_ball_recovered_frames=frames,
+                        backward_ball_review_ids=[c["track_id"] for c in alternative.get("review_candidates", [])],
+                    )
     if not predictions:
         raise ValueError("No saved Link Player events in the selected run")
-    return revision, predictions, handoff, release_handoff
+    return revision, predictions, handoff, release_handoff, backward_handoff
 
 
 def median_iou_sweep(clips, truth, strict_matches, predictions, variants):
@@ -181,6 +219,9 @@ def evaluate(predictions, evaluation_csv):
     compare_release_flight = "release_flight" in next(iter(predictions.values()))
     if compare_release_flight:
         variants["release_flight"] = "reanchored"
+    compare_backward_ball = "backward_ball" in next(iter(predictions.values()))
+    if compare_backward_ball:
+        variants["backward_ball"] = "reanchored"
     cohorts = {
         "all": scorable,
         "field_goals": [clip for clip in scorable if truth[clip]["action"] != "Free Throw"],
@@ -205,7 +246,7 @@ def evaluate(predictions, evaluation_csv):
                 changed=sum(predictions[c][variant] != predictions[c][reference] for c in source_clips),
                 gained=sorted(hits - old_hits), lost=sorted(old_hits - hits),
             )
-            if variant in ("reanchored", "release_flight") and compare_release_flight:
+            if variant in ("reanchored", "release_flight", "backward_ball") and compare_release_flight:
                 group[variant]["top3_correct"] = sum(
                     bool(matched[c].intersection(predictions[c][f"{variant}_review_ids"][:3]))
                     for c in clips
@@ -224,6 +265,15 @@ def evaluate(predictions, evaluation_csv):
                                                  for p in predictions[c]["release_flight_candidates"]),
                 ) for c in clips
             }
+            if compare_backward_ball:
+                for c, case in group["case_diagnostics"].items():
+                    p = predictions[c]
+                    case.update(
+                        backward_ball=p["backward_ball"], backward_reason=p["backward_ball_reason"],
+                        recovered_ball_frames=len(p["backward_ball_recovered_frames"]),
+                        gt_in_backward_candidates=any(item["track_id"] in matched[c]
+                                                      for item in p["backward_ball_candidates"]),
+                    )
         results[name] = group
     return results
 
@@ -237,14 +287,17 @@ def main():
                         help="M01 data root for the post-prediction median IoU sweep")
     parser.add_argument("--compare-release-flight", action="store_true",
                         help="Compare stationary rising launches to the reanchored five-tier baseline")
+    parser.add_argument("--compare-backward-ball", action="store_true",
+                        help="Compare rim-seeded backward association of cached RF-DETR detections")
     args = parser.parse_args()
     cache = args.cached_link_run.resolve()
     out = args.output_dir.resolve()
     if out.is_relative_to(cache):
         parser.error("Replay reports must be outside the frozen Link Player run")
 
-    revision, predictions, handoff, release_handoff = run_replay(
+    revision, predictions, handoff, release_handoff, backward_handoff = run_replay(
         cache, args.upstream_repo.resolve(), compare_release_flight=args.compare_release_flight,
+        compare_backward_ball=args.compare_backward_ball,
     )
     from pipeline.media import atomic_json
 
@@ -255,6 +308,9 @@ def main():
     if release_handoff:
         atomic_json(out / "release_flight_links.json", dict(schema_version=1, selection_policy="reanchored-release-flight",
                                                           upstream_commit=revision, events=release_handoff))
+    if backward_handoff:
+        atomic_json(out / "backward_ball_links.json", dict(schema_version=1, selection_policy="reanchored-backward-ball",
+                                                          upstream_commit=revision, events=backward_handoff))
     # Evaluation labels are read after all variants' nominations have been saved.
     audit = cache / "m01_audit.csv"
     if args.data_dir is not None:

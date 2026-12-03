@@ -109,6 +109,78 @@ def _foot_position(box):
     return (left + right) / 2, bottom
 
 
+def _observed_rim_tail(ball_rows, crossing):
+    rim_time, ball_id = crossing
+    rows = sorted((r for r in ball_rows
+                   if rim_time - 1.7 <= r["source_timestamp_s"] <= rim_time + .06
+                   and (ball := r.get("ball_track")) and ball.get("ball_track_id") == ball_id
+                   and ball.get("confirmed") and ball.get("observed")),
+                  key=lambda r: r["source_timestamp_s"])
+    if not rows or abs(rows[-1]["source_timestamp_s"] - rim_time) > .08:
+        return []
+    start = max((i for i in range(1, len(rows))
+                 if rows[i]["source_timestamp_s"] - rows[i-1]["source_timestamp_s"] > .14), default=0)
+    return rows[start:]
+
+
+def extend_ball_path_backward(ball_rows, crossing, frame_diagonal, ball_threshold):
+    """Extend an observed rim path with locally consistent cached RF-DETR boxes."""
+    if crossing is None:
+        return {}
+    tail = _observed_rim_tail(ball_rows, crossing)
+    if len(tail) < 3:
+        return {}
+
+    def size(box):
+        x1, y1, x2, y2 = box
+        return hypot(x2 - x1, y2 - y1)
+
+    rim_time, ball_id = crossing
+    prefix = [(r["source_timestamp_s"], *r["ball_track"]["center_xy"], size(r["ball_track"]["bbox_xyxy"]))
+              for r in reversed(tail[:4])]
+    earlier = sorted((r for r in ball_rows if rim_time - 1.7 <= r["source_timestamp_s"] < prefix[-1][0]),
+                     key=lambda r: r["source_timestamp_s"], reverse=True)
+    added = {}
+    for row in earlier:
+        t = row["source_timestamp_s"]
+        last_t, last_x, last_y, _ = prefix[-1]
+        dt = last_t - t
+        if dt > .13:
+            break
+        recent = prefix[-4:]
+        speeds = [((a[1] - b[1]) / (a[0] - b[0]), (a[2] - b[2]) / (a[0] - b[0]))
+                  for a, b in zip(recent, recent[1:])]
+        vx = .5 * speeds[-1][0] + .5 * median(v[0] for v in speeds)
+        vy = .5 * speeds[-1][1] + .5 * median(v[1] for v in speeds)
+        diameter = median(p[3] for p in prefix[-5:])
+        limit = .01 * frame_diagonal + .75 * diameter + .15 * hypot(vx, vy) * dt
+        matches = []
+        for detection in row.get("detections", []):
+            if detection["label"] != "ball" or detection["score"] < ball_threshold:
+                continue
+            box = detection["bbox_xyxy"]
+            measured = size(box)
+            if not diameter / 2.5 <= measured <= 2.5 * diameter:
+                continue
+            x1, y1, x2, y2 = box
+            x, y = (x1 + x2) / 2, (y1 + y2) / 2
+            error = hypot(x - (last_x - vx * dt), y - (last_y - vy * dt))
+            if error <= limit:
+                matches.append((error, x, y, measured, detection))
+        matches.sort(key=lambda m: m[0])
+        if not matches:
+            continue
+        if len(matches) > 1 and matches[1][0] - matches[0][0] < .25 * diameter:
+            break
+        _, x, y, measured, detection = matches[0]
+        prefix.append((t, x, y, measured))
+        added[row["source_frame_idx"]] = dict(
+            ball_track_id=ball_id, center_xy=[x, y], bbox_xyxy=detection["bbox_xyxy"],
+            score=detection["score"], confirmed=True, observed=True, association_source="backward_rim",
+        )
+    return added if len(added) >= 3 else {}
+
+
 def stationary_release_flight(tracks, ball_rows, crossing, window_start, fps):
     """Rank stationary, head-height launches that connect to a confirmed rim crossing.
 
@@ -118,21 +190,11 @@ def stationary_release_flight(tracks, ball_rows, crossing, window_start, fps):
     if crossing is None:
         return [], "no_unique_rim_crossing"
     rim_time, ball_id = crossing
-    points = []
-    for row in ball_rows:
-        t = row["source_timestamp_s"]
-        ball = row.get("ball_track") or {}
-        if (rim_time - 1.7 <= t <= rim_time + .06 and ball.get("ball_track_id") == ball_id
-                and ball.get("confirmed") and ball.get("observed")):
-            x, y = ball["center_xy"]
-            points.append((t, row["source_frame_idx"] - window_start, x, y))
-    points.sort()
-    if not points or abs(points[-1][0] - rim_time) > .08:
+    points = [(r["source_timestamp_s"], r["source_frame_idx"] - window_start, *r["ball_track"]["center_xy"])
+              for r in _observed_rim_tail(ball_rows, crossing)]
+    if not points:
         return [], "no_observed_rim_path"
 
-    # Retain the connected observations leading into the crossing.
-    breaks = [i for i in range(1, len(points)) if points[i][0] - points[i - 1][0] > .14]
-    points = points[breaks[-1]:] if breaks else points
     near_rim = min(points, key=lambda p: abs(p[0] - rim_time))
     if rim_time - points[0][0] < .42:
         return [], "rim_path_does_not_reach_release_window"

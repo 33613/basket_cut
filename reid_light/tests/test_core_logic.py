@@ -140,6 +140,51 @@ def test_stationary_release_flight_uses_ascending_ball_and_preserves_review_on_a
     assert stationary_release_flight(shooter, fragmented, crossing, window, fps)[1] == "rim_path_does_not_reach_release_window"
 
 
+def test_backward_ball_replay_recovers_a_launch_only_from_observed_boxes():
+    from types import SimpleNamespace
+
+    from cli.replay_m01_selection import replay_backward_ball
+    from reid_light.shot_selection import rim_crossing_path, stationary_release_flight
+
+    source = dict(width=640, height=480, fps=50)
+    window = 200
+    rim_y = 205 - 450 * .92 + 330 * .92 ** 2
+    balls = []
+    for frame in range(240, 307, 2):
+        t = frame / source["fps"]
+        flight = max(0., t - 5.08)
+        x, y = 100 + 60 * flight, 205 - 450 * flight + 330 * flight ** 2
+        box = (x - 4, y - 4, x + 4, y + 4)
+        balls.append(dict(
+            source_frame_idx=frame, source_timestamp_s=t,
+            ball_track=dict(ball_track_id=8 if frame >= 274 else 6, center_xy=(x, y), bbox_xyxy=box,
+                            observed=True, confirmed=True),
+            detections=[dict(label="ball", bbox_xyxy=box, score=.85),
+                        dict(label="ball", bbox_xyxy=(400, 300, 408, 308), score=.98)],
+            rims=[dict(bbox_xyxy=(135, rim_y - 5, 175, rim_y + 5))],
+        ))
+    shooter = [SimpleNamespace(frame_idx=f - window, track_id=4, bbox_xyxy=(80, 200, 120, 300), det_score=.9)
+               for f in range(230, 308)]
+    crossing = rim_crossing_path(balls)
+    candidates, reason = stationary_release_flight(shooter, balls, crossing, window, source["fps"])
+    assert not candidates
+    recovered, new_reason, frames = replay_backward_ball(
+        shooter, balls, crossing, window, source, reason, ball_threshold=.15,
+    )
+    assert new_reason == "unique_stationary_launch" and recovered[0]["track_id"] == 4
+    assert all(frame < 274 for frame in frames)
+    assert {row["ball_track"]["ball_track_id"] for row in balls} == {6, 8}
+
+    ambiguous = [dict(row, detections=[row["detections"][0]] * 2) if row["source_frame_idx"] < 274 else row
+                 for row in balls]
+    assert replay_backward_ball(
+        shooter, ambiguous, crossing, window, source, reason, ball_threshold=.15,
+    )[1] == "no_recoverable_prefix"
+    assert replay_backward_ball(
+        shooter, balls, crossing, window, source, new_reason, ball_threshold=.15,
+    )[1] == "existing_path_unchanged"
+
+
 def test_jersey_comparison_uses_disjoint_views_and_abstains_on_disagreement():
     from unittest.mock import Mock
 
