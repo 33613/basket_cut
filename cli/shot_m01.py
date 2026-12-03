@@ -20,7 +20,9 @@ from cli.shot_reid import configure_local_models
 from pipeline.media import atomic_json, sha256_file
 from reid_light.config import load_config
 from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal, load_m01_events
+from reid_light.jersey_comparison import compare_jersey_readers
 from reid_light.pipeline import LightHighlightIdentityPipeline
+from reid_light.review_model import EBARDReviewModel
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
 from reid_light.step5_matcher_gallery import MatchIdentityGallery
 
@@ -312,6 +314,7 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
     input_match = overlap(reid_input) if reid_input is not None else (None, 0, False)
     segment = overlap(selected) if selected is not None else (None, 0, False)
     decision = gallery.decisions.get(selected.track_uid) if selected is not None else None
+    jersey = gallery.numbers.get(selected.track_uid) if selected is not None else None
     profile = gallery.profiles.get(decision.player_id) if decision else None
     expected = (event["team_color"], event["jersey_number"])
     predicted = (profile.color_name, profile.jersey_number) if profile else None
@@ -339,6 +342,9 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
         reid_reason=decision.reason if decision else None,
         reid_appearance_distance=decision.best_distance if decision else None,
         reid_appearance_margin=decision.margin if decision else None,
+        direct_jersey_number=jersey.number if jersey else None,
+        direct_jersey_abstain_reason=jersey.abstain_reason if jersey else None,
+        direct_jersey_correct=(jersey is not None and jersey.number == expected[1]) if segment[2] else None,
         predicted=" #".join(predicted) if predicted else None,
         identity_assigned=predicted is not None,
         end_to_end_correct=(segment[2] and predicted == expected) if gt_scorable else None,
@@ -353,6 +359,8 @@ def summarize(rows):
     link_correct = sum(r["link_track_correct"] for r in scorable)
     assigned = sum(r["identity_assigned"] for r in rows)
     assigned_on_correct_segment = sum(r["identity_assigned"] and r["reid_segment_correct"] for r in scorable)
+    direct_read = sum(bool(r["direct_jersey_number"]) for r in scorable if r["reid_segment_correct"])
+    direct_correct = sum(r["direct_jersey_correct"] is True for r in scorable)
     return dict(
         goals=len(rows), gt_scorable=len(scorable), gt_insufficient=len(rows) - len(scorable),
         motip_found=motip_found, motip_recall_among_scorable=motip_found / len(scorable) if scorable else None,
@@ -365,6 +373,13 @@ def summarize(rows):
         identity_assigned_on_correct_segment=assigned_on_correct_segment,
         identity_unassigned_on_correct_segment=segments - assigned_on_correct_segment,
         identity_wrong_on_correct_segment=assigned_on_correct_segment - correct,
+        direct_numbers_read_on_correct_segment=direct_read,
+        direct_numbers_correct_on_correct_segment=direct_correct,
+        direct_numbers_wrong_on_correct_segment=direct_read - direct_correct,
+        direct_number_abstentions_on_correct_segment=dict(Counter(
+            r["direct_jersey_abstain_reason"] or "no_number_evidence" for r in scorable
+            if r["reid_segment_correct"] and not r["direct_jersey_number"]
+        )),
         identity_precision_given_correct_segment_and_assignment=(
             correct / assigned_on_correct_segment if assigned_on_correct_segment else None
         ),
@@ -383,6 +398,19 @@ def build_ocr_assisted_gallery(baseline):
     return alternative
 
 
+def gallery_with_numbers(baseline, numbers, *, ebqwen=False):
+    alternative = MatchIdentityGallery(baseline.match_id, baseline.cfg)
+    alternative.resolve_all(
+        list(baseline.tracklets.values()), baseline.teams, numbers, baseline.appearances,
+        cannot_link=baseline.cannot_link,
+    )
+    if ebqwen:
+        for decision in alternative.decisions.values():
+            if decision.status == "anchor":
+                decision.reason = "ebqwen_two_frame_groups_agree"
+    return alternative
+
+
 def write_m01_scores(out, rows):
     with (out / "m01_scores.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -393,6 +421,21 @@ def write_m01_scores(out, rows):
         "field_goals": summarize([r for r in rows if r["action"] != "Free Throw"]),
         "free_throws": summarize([r for r in rows if r["action"] == "Free Throw"]),
     }
+
+
+def compare_m01_scores(out, rows, variant_rows):
+    summary = write_m01_scores(out, variant_rows)
+    paired = list(zip(rows, variant_rows, strict=True))
+    summary["gained_correct"] = [
+        base["clip"] for base, variant in paired
+        if variant["end_to_end_correct"] is True and base["end_to_end_correct"] is False
+    ]
+    summary["lost_correct"] = [
+        base["clip"] for base, variant in paired
+        if base["end_to_end_correct"] is True and variant["end_to_end_correct"] is False
+    ]
+    atomic_json(out / "m01_summary.json", summary)
+    return summary
 
 
 def run_m01(args, events, out):
@@ -438,12 +481,21 @@ def run_m01(args, events, out):
         "M01", {k: v[2] for k, v in found.items()}, scorers_only=True,
     )
     pipe.export_gallery_report(gallery, out / "gallery_report.json", scorer_clip_ids=by_id)
-    alternative = None
+    variants = {}
     if args.compare_ocr_assistance:
-        alternative_out = out / "ocr-assisted"
-        alternative_out.mkdir(exist_ok=True)
-        alternative = build_ocr_assisted_gallery(gallery)
-        pipe.export_gallery_report(alternative, alternative_out / "gallery_report.json", scorer_clip_ids=by_id)
+        variants["ocr-assisted"] = build_ocr_assisted_gallery(gallery)
+    if args.compare_ebqwen is not None:
+        model = EBARDReviewModel(
+            model_path=args.compare_ebqwen, processor_path=args.ebqwen_processor, device=args.device,
+        )
+        matched_parseq, ebqwen, trace = compare_jersey_readers(
+            gallery.tracklets.values(), gallery.numbers, cfg.step3_jnr, model,
+        )
+        variants["parseq-same-views"] = gallery_with_numbers(gallery, matched_parseq)
+        variants["ebqwen"] = gallery_with_numbers(gallery, ebqwen, ebqwen=True)
+        atomic_json(out / "ebqwen" / "jersey_reads.json", trace)
+    for name, variant in variants.items():
+        pipe.export_gallery_report(variant, out / name / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
         upstream=link.get("upstream_shooter_track_id", link["shooter_track_id"]),
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
@@ -458,7 +510,7 @@ def run_m01(args, events, out):
         raise ValueError("M01 annotations contain repeated event IDs")
     labels = {e["event_id"]: e for e in truth}
     rows = []
-    assisted_rows = []
+    variant_rows = {name: [] for name in variants}
     for clip, entry in by_id.items():
         event = labels[clip]
         if event["path"] != entry["path"]:
@@ -467,8 +519,8 @@ def run_m01(args, events, out):
         link, raw_tracks, scoped = found[clip]
         reid_input = next((track for track in scoped if track.is_target_scorer), None)
         rows.append(score_clip(evaluation_event, link, raw_tracks, gallery, reid_input=reid_input))
-        if alternative is not None:
-            assisted_rows.append(score_clip(evaluation_event, link, raw_tracks, alternative, reid_input=reid_input))
+        for name, variant in variants.items():
+            variant_rows[name].append(score_clip(evaluation_event, link, raw_tracks, variant, reid_input=reid_input))
     summary = {
         "selection_policy": args.selection_policy,
         "segment_policy": args.segment_policy,
@@ -486,19 +538,12 @@ def run_m01(args, events, out):
         ],
         **write_m01_scores(out, rows),
     }
-    if alternative is not None:
-        assisted_summary = write_m01_scores(alternative_out, assisted_rows)
-        paired = list(zip(rows, assisted_rows, strict=True))
-        assisted_summary["gained_correct"] = [
-            base["clip"] for base, assisted in paired
-            if assisted["end_to_end_correct"] is True and base["end_to_end_correct"] is False
-        ]
-        assisted_summary["lost_correct"] = [
-            base["clip"] for base, assisted in paired
-            if base["end_to_end_correct"] is True and assisted["end_to_end_correct"] is False
-        ]
-        atomic_json(alternative_out / "m01_summary.json", assisted_summary)
-        summary["ocr_assistance_comparison"] = assisted_summary
+    for name, key in (("ocr-assisted", "ocr_assistance_comparison"),
+                      ("parseq-same-views", "parseq_same_views"),
+                      ("ebqwen", "ebqwen_comparison")):
+        if name in variants:
+            reference = variant_rows["parseq-same-views"] if name == "ebqwen" else rows
+            summary[key] = compare_m01_scores(out / name, reference, variant_rows[name])
     atomic_json(out / "m01_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
 
@@ -520,6 +565,10 @@ def main():
                         help="Optionally extend the scorer's continuous track to the inferred rim time and padding")
     parser.add_argument("--compare-ocr-assistance", action="store_true",
                         help="Compare OCR-assisted matching using the same extracted track evidence")
+    parser.add_argument("--compare-ebqwen", type=Path,
+                        help="Local EBQwen weights to test a replacement jersey reader")
+    parser.add_argument("--ebqwen-processor", type=Path,
+                        help="Local Qwen2.5-VL-3B-Instruct processor files")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
     parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
@@ -535,6 +584,12 @@ def main():
         parser.error("--goal-hint must be finite and positive")
     if args.selection_policy != "upstream" and not args.cached_link_run:
         parser.error("Experimental selection requires --cached-link-run")
+    if (args.compare_ebqwen is None) != (args.ebqwen_processor is None):
+        parser.error("--compare-ebqwen and --ebqwen-processor are used together")
+    if args.compare_ebqwen is not None:
+        for path in (args.compare_ebqwen, args.ebqwen_processor):
+            if not (path / "config.json").is_file():
+                parser.error(f"Missing local model or processor config.json: {path}")
 
     data = args.data_dir.resolve()
     events = read_inputs(data / "clips/M01", args.goal_hint)

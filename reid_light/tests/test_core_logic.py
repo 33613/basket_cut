@@ -46,6 +46,35 @@ def test_normalize_jersey_preserves_double_zero_vs_zero():
     assert normalize_jersey_label("105") is None
 
 
+def test_jersey_comparison_uses_disjoint_views_and_abstains_on_disagreement():
+    from unittest.mock import Mock
+
+    from reid_light.jersey_comparison import compare_jersey_readers
+    from reid_light.schemas import FrameNumberReading
+
+    cfg = Step3JNRConfig()
+    crop = _solid_crop((230, 210, 15))
+    frames = [0, 3, 6, 9, 12]
+    track = Tracklet("scorer", "M01", "M01_001", 1, [
+        FrameObservation(f, f / 50, (10, 10, 40, 80), torso_rgb=crop)
+        for f in frames
+    ])
+    baseline = {"scorer": NumberPrediction("00", frame_readings=[
+        FrameNumberReading(f, .9 if f else .1, "00", .95, .9, {"00": .95}) for f in frames
+    ])}
+    model = Mock()
+    model.predict_images.side_effect = ["00", "00"]
+    parseq, ebqwen, trace = compare_jersey_readers([track], baseline, cfg, model)
+    assert parseq["scorer"].number == ebqwen["scorer"].number == "00"
+    assert trace["scorer"]["frame_groups"] == [[3, 9], [6, 12]]
+    assert model.predict_images.call_count == 2
+    assert ebqwen["scorer"].posterior == {}
+    model.predict_images.side_effect = ["00", "0"]
+    _, ebqwen, trace = compare_jersey_readers([track], baseline, cfg, model)
+    assert ebqwen["scorer"].number is None
+    assert trace["scorer"]["abstain_reason"] == "ebqwen_disagreement"
+
+
 def test_m01_audit_separates_unscorable_tracks_and_wrong_selection():
     from cli.audit_shot_m01 import audit_selection
     from cli.shot_m01 import score_clip, summarize
