@@ -70,17 +70,28 @@ def read_shooter_tube(event):
     return Tracklet(f"{clip_id}:CVAT", "M01", clip_id, 0, observations)
 
 
-def _tube_overlap(track, event):
-    """Measure overlap and count supported frames around the shot on shared frames."""
+def _visible_boxes_near_goal(event):
     goal, fps = int(event["goal_frame"]), float(event["fps"])
-    boxes = [(o.bbox_xyxy, event["visible_boxes"][o.frame_idx]) for o in track.observations
-             if goal-1.5*fps <= o.frame_idx <= goal+.25*fps and o.frame_idx in event["visible_boxes"]]
-    scores = []
-    for left, right in boxes:
-        a, b = np.asarray(left), np.asarray(right)
+    return {frame: bbox for frame, bbox in event["visible_boxes"].items()
+            if goal-1.5*fps <= frame <= goal+.25*fps}
+
+
+def _tube_frame_ious(track, visible_boxes):
+    scores = {}
+    for obs in track.observations:
+        if obs.frame_idx not in visible_boxes:
+            continue
+        a = np.asarray(obs.bbox_xyxy)
+        b = np.asarray(visible_boxes[obs.frame_idx])
         overlap = np.maximum(0, np.minimum(a[2:],b[2:])-np.maximum(a[:2],b[:2])).prod()
         union = (a[2:]-a[:2]).prod() + (b[2:]-b[:2]).prod() - overlap
-        scores.append(float(overlap/max(1,union)))
+        scores[obs.frame_idx] = float(overlap/max(1,union))
+    return scores
+
+
+def _tube_overlap(track, event):
+    """Measure overlap and count supported frames around the shot on shared frames."""
+    scores = list(_tube_frame_ious(track, _visible_boxes_near_goal(event)).values())
     supported = sum(score >= .50 for score in scores)
     return (float(np.median(scores)) if len(scores) >= 3 else None), supported
 

@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 from cli.shot_reid import configure_local_models
 from pipeline.media import atomic_json, sha256_file
 from reid_light.config import load_config
-from reid_light.eval.m01_gallery import _tube_overlap, load_m01_events
+from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal, load_m01_events
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
 
@@ -178,7 +178,7 @@ print(json.dumps(dict(motip=str(settings.motip_checkpoint), action=str(settings.
         yield handoff
 
 
-def load_link_event(run_dir, timeline, source_meta, event, dest):
+def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops=True):
     """Translate original Link Player window tracks to the M01 source frame clock."""
     clip = event["event_id"]
     directory = run_dir / "events" / clip
@@ -208,7 +208,7 @@ def load_link_event(run_dir, timeline, source_meta, event, dest):
     anchor = min(end, max(begin, round(peak * fps))) if peak is not None else (begin + end) // 2
     tracks = load_motip_tracks_jsonl(
         dest, match_id="M01", clip_id=clip, scorer_track_id=tid, event_frame_idx=anchor,
-        video_path=event["path"] if tid is not None else None,
+        video_path=event["path"] if tid is not None and decode_crops else None,
         crop_track_ids=frozenset({tid}),
     )
     # Keep full MOTIP box context for overlap and independent tracking evaluation.
@@ -221,6 +221,8 @@ def load_link_event(run_dir, timeline, source_meta, event, dest):
 
 def score_clip(event, link, raw_tracks, gallery):
     clip = event["event_id"]
+    gt_frame_count = len(_visible_boxes_near_goal(event))
+    gt_scorable = gt_frame_count >= 3
 
     def overlap(track):
         iou, frames = _tube_overlap(track, event)
@@ -238,33 +240,42 @@ def score_clip(event, link, raw_tracks, gallery):
     predicted = (profile.color_name, profile.jersey_number) if profile else None
     return dict(
         clip=clip, action=event["action_label"], goal_frame=int(event["goal_frame"]),
+        gt_visible_frames_near_goal=gt_frame_count, gt_scorable=gt_scorable,
         nominal_goal_time_s=event["nominal_goal_time_s"],
         gt_player_id=event["player_id"], expected=" #".join(expected),
-        gt_motip_track=best[0] if best else None, motip_found=best is not None,
+        gt_motip_track=best[0] if best else None, motip_found=(best is not None) if gt_scorable else None,
         link_status=link["status"], link_method=link.get("attribution_method"),
         selection_basis=link.get("selection_basis"),
         link_diagnostics=json.dumps(link.get("diagnostics", []), ensure_ascii=False),
-        link_track=link["shooter_track_id"], link_track_correct=bool(raw_selected and raw_selected[2]),
+        link_track=link["shooter_track_id"],
+        link_track_correct=bool(raw_selected and raw_selected[2]) if gt_scorable else None,
         reid_track=selected.track_uid if selected else None, reid_segment_iou=segment[0],
-        reid_segment_matched_frames=segment[1], reid_segment_correct=segment[2],
+        reid_segment_matched_frames=segment[1],
+        reid_segment_correct=segment[2] if gt_scorable else None,
         reid_status=decision.status if decision else None,
         reid_reason=decision.reason if decision else None,
         predicted=" #".join(predicted) if predicted else None,
-        identity_assigned=predicted is not None, end_to_end_correct=segment[2] and predicted == expected,
+        identity_assigned=predicted is not None,
+        end_to_end_correct=(segment[2] and predicted == expected) if gt_scorable else None,
     )
 
 
 def summarize(rows):
-    correct = sum(r["end_to_end_correct"] for r in rows)
-    segments = sum(r["reid_segment_correct"] for r in rows)
+    scorable = [r for r in rows if r["gt_scorable"]]
+    correct = sum(r["end_to_end_correct"] for r in scorable)
+    segments = sum(r["reid_segment_correct"] for r in scorable)
+    motip_found = sum(r["motip_found"] for r in scorable)
+    link_correct = sum(r["link_track_correct"] for r in scorable)
     assigned = sum(r["identity_assigned"] for r in rows)
-    assigned_on_correct_segment = sum(r["identity_assigned"] and r["reid_segment_correct"] for r in rows)
+    assigned_on_correct_segment = sum(r["identity_assigned"] and r["reid_segment_correct"] for r in scorable)
     return dict(
-        goals=len(rows), motip_found=sum(r["motip_found"] for r in rows),
+        goals=len(rows), gt_scorable=len(scorable), gt_insufficient=len(rows) - len(scorable),
+        motip_found=motip_found, motip_recall_among_scorable=motip_found / len(scorable) if scorable else None,
         link_nominated=sum(r["link_track"] is not None for r in rows),
-        link_track_correct=sum(r["link_track_correct"] for r in rows),
+        link_track_correct=link_correct, link_accuracy_given_motip_found=link_correct / motip_found if motip_found else None,
         reid_segment_correct=segments, identity_assigned=assigned, end_to_end_correct=correct,
         end_to_end_accuracy=correct / len(rows) if rows else None,
+        end_to_end_accuracy_among_scorable=correct / len(scorable) if scorable else None,
         identity_accuracy_given_correct_segment=correct / segments if segments else None,
         identity_precision_given_correct_segment_and_assignment=(
             correct / assigned_on_correct_segment if assigned_on_correct_segment else None

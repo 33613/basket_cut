@@ -46,6 +46,31 @@ def test_normalize_jersey_preserves_double_zero_vs_zero():
     assert normalize_jersey_label("105") is None
 
 
+def test_m01_audit_separates_unscorable_tracks_and_wrong_selection():
+    from cli.audit_shot_m01 import audit_selection
+    from cli.shot_m01 import score_clip, summarize
+
+    bbox = (10, 10, 30, 70)
+    event = dict(event_id="clip", action_label="2PT Shot", goal_frame=100, fps=50,
+                 visible_boxes={100: bbox}, nominal_goal_time_s=2.0,
+                 team_color="black", jersey_number="7", player_id="player")
+    track = Tracklet("clip:T0007", "M01", "clip", 7, [
+        FrameObservation(f, f / 50, bbox) for f in (99, 100, 101)
+    ])
+    link = dict(shooter_track_id=3, status="forced_top1_target",
+                candidates=[dict(track_id=3), dict(track_id=7)])
+    gallery = MatchIdentityGallery("M01", Step5GalleryConfig())
+    score = score_clip(event, link, [track], gallery)
+    assert score["motip_found"] is None
+    assert summarize([score])["gt_insufficient"] == 1
+
+    event["visible_boxes"] = {f: bbox for f in (99, 100, 101)}
+    result = audit_selection(event, link, [track])
+    assert result["strict_matching_raw_track_ids"] == [7]
+    assert result["gt_rank_in_exported_candidates"] == 2
+    assert result["selection_reason"] == "gt_track_exported_in_candidates_but_not_selected"
+
+
 def test_step1_overlap_and_id_switch_split():
     cleaner = TrackletCleaner(
         Step1CleanConfig(use_pose_keypoints=False, split_gap_frames=4, split_color_jump_threshold=0.20)
