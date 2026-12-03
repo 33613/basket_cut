@@ -11,10 +11,8 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-from pipeline.identity.archive import keypoints_for_crop
 from reid_light.schemas import AppearanceRepresentation, Tracklet
 from reid_light.step4_appearance_reid import l2_normalize
-from tools.models.kpr_checkpoint import PUBLISHED_SHA256
 
 
 _KPR_WORKER = """
@@ -200,8 +198,10 @@ class KPRSubprocessExtractor:
         keypoint_conf_threshold: float = 0.35,
         device: str = "cuda:0",
         batch_size: int = 64,
-        expected_sha256: str = PUBLISHED_SHA256,
+        expected_sha256: str | None = None,
     ) -> None:
+        from tools.models.kpr_checkpoint import PUBLISHED_SHA256
+
         self.repo_root = Path(__file__).resolve().parents[1]
         self.kpr_python = kpr_python.expanduser().absolute()
         self.kpr_root = kpr_root.expanduser().resolve()
@@ -215,12 +215,14 @@ class KPRSubprocessExtractor:
         self.keypoint_conf_threshold = keypoint_conf_threshold
         self.device = device
         self.batch_size = batch_size
-        self.expected_sha256 = expected_sha256
+        self.expected_sha256 = PUBLISHED_SHA256 if expected_sha256 is None else expected_sha256
 
     def extract_both_modes(
         self,
         tracklets: Sequence[Tracklet],
     ) -> tuple[dict[str, AppearanceRepresentation], dict[str, AppearanceRepresentation]]:
+        from pipeline.identity.archive import keypoints_for_crop
+
         bgr_crops: list[np.ndarray] = []
         kps_list: list[np.ndarray] = []
         has_kp_list: list[bool] = []
