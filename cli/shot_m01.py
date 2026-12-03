@@ -23,6 +23,7 @@ from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal,
 from reid_light.jersey_comparison import compare_jersey_readers
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.review_model import EBARDReviewModel
+from reid_light.shot_selection import stronger_earlier_control
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
 from reid_light.step5_matcher_gallery import MatchIdentityGallery
 
@@ -179,30 +180,6 @@ print(json.dumps(dict(motip=str(settings.motip_checkpoint), action=str(settings.
             atomic_json(retained / "cache_key.json", provenance)
             retained.rename(handoff)
         yield handoff
-
-
-def stronger_earlier_control(link):
-    """Find a stronger removed candidate on the selected ball path using cached evidence alone."""
-    original = link["shooter_track_id"]
-    chosen = next((c for c in link.get("candidates", [])
-                   if c.get("track_id") == original and c.get("ball_evidence")), None)
-    if chosen is None:
-        return None
-    ball = chosen["ball_evidence"]
-    path, rim = ball.get("ball_track_id"), ball.get("rim_anchor_source_s")
-    control, score = ball.get("control_interval_source_s"), chosen.get("score")
-    if path is None or rim is None or not control or score is None:
-        return None
-
-    eligible = []
-    for candidate in link.get("earlier_ball_controls", []):
-        evidence = candidate.get("ball_evidence") or {}
-        interval, value = candidate.get("action_interval_source_s"), candidate.get("score")
-        if (evidence.get("ball_track_id") == path and evidence.get("rim_anchor_source_s") == rim
-                and interval and control[0] > interval[-1] + .025
-                and value is not None and value > score):
-            eligible.append(candidate)
-    return max(eligible, key=lambda c: (c["score"], -c["track_id"]), default=None)
 
 
 def shooter_observations(track, begin, end, *, extension_end=None, max_tracking_gap_s=.25):

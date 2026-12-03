@@ -46,6 +46,23 @@ def test_normalize_jersey_preserves_double_zero_vs_zero():
     assert normalize_jersey_label("105") is None
 
 
+def test_rim_reanchor_requires_a_unique_observed_downward_crossing():
+    from reid_light.shot_selection import infer_rim_crossing
+
+    def rows(start=5., tid=1, ys=(95., 102., 108.), observed=True):
+        return [
+            dict(source_timestamp_s=start + i * .04,
+                 ball_track=dict(ball_track_id=tid, center_xy=[150., y], observed=observed, confirmed=True),
+                 rims=[dict(bbox_xyxy=[130., 95., 170., 105.])])
+            for i, y in enumerate(ys)
+        ]
+
+    assert 5.02 < infer_rim_crossing(rows()) < 5.04
+    assert infer_rim_crossing(rows(ys=(108., 102., 95.))) is None
+    assert infer_rim_crossing(rows(observed=False)) is None
+    assert infer_rim_crossing(rows() + rows(start=6., tid=2)) is None
+
+
 def test_jersey_comparison_uses_disjoint_views_and_abstains_on_disagreement():
     from unittest.mock import Mock
 
