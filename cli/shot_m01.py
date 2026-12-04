@@ -279,8 +279,15 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
     )
     # Keep full MOTIP box context for overlap and independent tracking evaluation.
     extension_end = None
-    if segment_policy == "through-rim":
+    extension_source = None
+    if segment_policy in {"through-rim", "through-rim-contact"}:
         rim = (candidate.get("ball_evidence") or {}).get("rim_anchor_source_s")
+        extension_source = "candidate_rim_anchor"
+        local_contact = candidate.get("local_contact") or {}
+        if (rim is None and segment_policy == "through-rim-contact"
+                and link.get("selection_basis") == "local_ball_contact_action" and local_contact.get("track_id") == tid):
+            rim = link.get("inferred_rim_time_s")
+            extension_source = "inferred_rim_after_local_contact"
         if isinstance(rim, (int, float)) and math.isfinite(rim) and peak is not None and rim >= peak:
             extension_end = min(window_end - 1, math.ceil((rim + segment_padding_s) * fps))
     scoped = []
@@ -294,6 +301,8 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
         if not observations:
             raise ValueError(f"{clip}: no MOTIP observations for the nominated shooter segment")
         link["reid_input_extended"] = observations[-1].frame_idx > end
+        if link["reid_input_extended"]:
+            link["reid_input_extension_source"] = extension_source
         scoped.append(replace(track, observations=observations))
     return link, tracks, scoped
 
@@ -645,6 +654,7 @@ def run_m01(args, events, out):
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
         inferred_rim_time_s=link.get("inferred_rim_time_s"),
         reid_input_extended=link.get("reid_input_extended", False),
+        reid_input_extension_source=link.get("reid_input_extension_source"),
     ) for clip, (link, _, _) in found.items()}
     atomic_json(out / "m01_nominations.json", nominations)
 
@@ -671,6 +681,8 @@ def run_m01(args, events, out):
         "replayed_links": str(args.replayed_links.resolve()) if args.replayed_links else None,
         "segment_policy": args.segment_policy,
         "extended_reid_inputs": sum(n["reid_input_extended"] for n in nominations.values()),
+        "extended_local_contact_clips": [clip for clip, n in nominations.items()
+                                         if n["reid_input_extension_source"] == "inferred_rim_after_local_contact"],
         "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
         "changed_nominations": sum(n["upstream"] != n["selected"] for n in nominations.values()),
         "correct_nominations_missing_matching_reid_segment": [
@@ -732,8 +744,8 @@ def main():
                         default="upstream")
     parser.add_argument("--replayed-links", type=Path,
                         help="Use nominations and their exact windows from offline rim re-anchoring")
-    parser.add_argument("--segment-policy", choices=("original", "through-rim"), default="original",
-                        help="Optionally extend the scorer's continuous track to the inferred rim time and padding")
+    parser.add_argument("--segment-policy", choices=("original", "through-rim", "through-rim-contact"), default="original",
+                        help="Extend continuous tracks through their rim anchor, optionally using the inferred rim for local contacts")
     parser.add_argument("--compare-ocr-assistance", action="store_true",
                         help="Compare OCR-assisted matching using the same extracted track evidence")
     parser.add_argument("--compare-ebqwen", type=Path,

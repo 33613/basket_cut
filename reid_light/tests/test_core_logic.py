@@ -540,6 +540,46 @@ def test_m01_through_rim_keeps_same_continuous_track():
     assert [o.frame_idx for o in extended] == [246, 250, 253]
 
 
+def test_contact_through_rim_uses_frozen_observed_rim_and_stops_at_track_gap(tmp_path):
+    import json
+
+    from cli.shot_m01 import load_link_event
+    from pipeline.media import sha256_file
+
+    clip = "M01_001"
+    folder = tmp_path / "events" / clip
+    folder.mkdir(parents=True)
+    link_path = folder / "link.json"
+    link_path.write_text(json.dumps(dict(shooter_track_id=7)))
+    tracks = folder / "tracks.jsonl"
+    tracks.write_text("".join(json.dumps(dict(track_id=4, frame_idx=f, bbox_xyxy=[5, 5, 30, 50])) + "\n"
+                              for f in (5, 10, 14, 19, 24, 29, 50, 56, 60)))
+    timeline = dict(window_start_frame=100, window_end_frame_exclusive=180)
+    source = dict(fps=50., frame_count=200, sha256="video-fingerprint")
+    manifest = dict(
+        source_video_sha256=source["sha256"], **timeline,
+        original_link_sha256=sha256_file(link_path), tracks_sha256=sha256_file(tracks), inferred_rim_time_s=2.8,
+        link=dict(event_id=clip, shooter_track_id=4, selection_basis="local_ball_contact_action",
+                  trajectory=dict(source_start_frame=105, source_end_frame_inclusive=119),
+                  candidates=[dict(track_id=4, peak_source_time_s=2.28, local_contact=dict(track_id=4))]),
+    )
+
+    def load(policy, replay=manifest):
+        link, _, scoped = load_link_event(tmp_path, timeline, source, dict(event_id=clip),
+                                         tmp_path / "source.jsonl", decode_crops=False,
+                                         replay=replay, segment_policy=policy)
+        return link, scoped[0]
+
+    old, old_track = load("through-rim")
+    assert old_track.end_frame == 119 and not old["reid_input_extended"]
+    new, new_track = load("through-rim-contact")
+    assert new_track.start_frame == old_track.start_frame and new_track.event_frame_idx == old_track.event_frame_idx
+    assert new_track.raw_track_id == 4 and new_track.end_frame == 129
+    assert new["reid_input_extension_source"] == "inferred_rim_after_local_contact"
+    assert load("through-rim-contact", dict(manifest, inferred_rim_time_s=None))[1].end_frame == 119
+    assert load("through-rim-contact", dict(manifest, link=dict(manifest["link"], selection_basis="action_reference")))[1].end_frame == 119
+
+
 def test_step1_overlap_and_id_switch_split():
     cleaner = TrackletCleaner(
         Step1CleanConfig(use_pose_keypoints=False, split_gap_frames=4, split_color_jump_threshold=0.20)
