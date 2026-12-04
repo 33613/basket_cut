@@ -61,7 +61,37 @@ def corroborated_candidates(actions, contacts, role_index, role_support, *, rim)
     return routes
 
 
-def replay(cache, upstream, handoff, limit):
+
+VISUAL_MODE_NAMES = ("contact_and_role", "contact_or_scorer")
+
+
+def visual_candidates(contacts, roles_by_track, role_index, role_support, peaks, *, rim, existing, limit):
+    """Compare two ways to recover review candidates without an action score floor."""
+    paired = {}
+    for contact in contacts:
+        tid = contact["track_id"]
+        nearby = role_support(role_index, tid, contact["start_s"] - .15, min(rim, contact["end_s"] + .15))
+        for label, support in nearby.items():
+            if not support["supported"]:
+                continue
+            rank = (len(contact["source_frames"]), support["support_frames"], support["mean_score"])
+            if tid not in paired or rank > paired[tid]["rank"]:
+                paired[tid] = dict(rank=rank, role=label, contact_frames=contact["source_frames"],
+                                   role_frames=[r["source_frame_idx"] for r in support["observations"]])
+
+    scorer = {tid: roles["scorer"] for tid, roles in roles_by_track.items() if roles["scorer"]["supported"]}
+    def tie_break(tid):
+        return -peaks.get(tid, {}).get("score", 0.), tid
+
+    first = sorted((tid for tid in paired if tid not in existing),
+                   key=lambda tid: (*(-v for v in paired[tid]["rank"]), *tie_break(tid)))[:limit]
+    fill = sorted((tid for tid in scorer if tid not in existing and tid not in paired),
+                  key=lambda tid: (-scorer[tid]["support_frames"], -scorer[tid]["mean_score"], *tie_break(tid)))
+    return dict(contact_and_role=first, contact_or_scorer=(first + fill)[:limit],
+                paired_evidence=paired, scorer_tracks=sorted(scorer))
+
+
+def replay(cache, upstream, handoff, limit, *, compare_visual=False):
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
     from contracts.tracks import load_tracks
@@ -99,6 +129,8 @@ def replay(cache, upstream, handoff, limit):
                        action_peaks={}, action_candidates=[], contacts=[], role_support={},
                        contact_action={}, role_action={}, added=[])
             predictions[clip] = row
+            if compare_visual:
+                row["visual"] = {name: [] for name in VISUAL_MODE_NAMES}
             if rim is None:
                 continue
 
@@ -118,17 +150,21 @@ def replay(cache, upstream, handoff, limit):
             # Associate detections against all visible players before testing actions.
             role_index = match_roles(ball, by_frame, dict(event, goal_time_s=rim), fps,
                                      set(by_track), lookback_s=1.75)
-            supported = {}
-            for tid, _ in role_index:
-                if tid not in supported:
-                    roles = role_support(role_index, tid, rim - 1.75, rim)
-                    supported[tid] = [label for label, evidence in roles.items() if evidence["supported"]]
+            roles_by_track = {tid: role_support(role_index, tid, rim - 1.75, rim)
+                              for tid in sorted({tid for tid, _ in role_index})}
+            supported = {tid: [label for label, evidence in roles.items() if evidence["supported"]]
+                         for tid, roles in roles_by_track.items()}
             routes = corroborated_candidates(usable, contacts, role_index, role_support, rim=rim)
             both = routes["contact_action"].keys() & routes["role_action"].keys()
             combined = {**routes["role_action"], **routes["contact_action"]}
             ordered = sorted(combined, key=lambda tid: (tid not in both, -combined[tid]["score"], tid))
             row.update(action_peaks=peaks, action_candidates=sorted(usable), contacts=contacts,
                        role_support=supported, **routes, added=[tid for tid in ordered if tid not in current][:limit])
+            if compare_visual:
+                row["visual"] = visual_candidates(
+                    contacts, roles_by_track, role_index, role_support, peaks, rim=rim, existing=set(current),
+                    limit=limit,
+                )
     if not predictions or predictions.keys() != handoff["events"].keys():
         raise ValueError("Cache and handoff must contain the same non-empty clip set")
     return predictions
@@ -137,6 +173,7 @@ def replay(cache, upstream, handoff, limit):
 def evaluate(predictions, audit):
     counts = defaultdict(Counter)
     focus = {}
+    visual_counts = defaultdict(lambda: defaultdict(Counter))
     for clip, row in predictions.items():
         truth = audit[clip]
         if truth["gt_scorable"] != "True":
@@ -154,6 +191,15 @@ def evaluate(predictions, audit):
             c["expanded_pool_correct"] += existing or recovered
             c["new_candidates"] += len(row["added"])
             c["still_missing_with_motip"] += bool(ids) and not (existing or recovered)
+            if "visual" in row:
+                pools = {"action_gated": row["added"], **{mode: row["visual"][mode] for mode in VISUAL_MODE_NAMES}}
+                for mode, additions in pools.items():
+                    v = visual_counts[key][mode]
+                    hits = ids.intersection(additions)
+                    v["expanded_pool_correct"] += existing or bool(hits)
+                    v["newly_recovered_clips"] += not existing and bool(hits)
+                    v["new_matching_candidates"] += len(hits)
+                    v["new_nonmatching_candidates"] += len(additions) - len(hits)
         if ids and row["chosen"] not in ids:
             focus[clip] = dict(
                 cohort=cohort, chosen=row["chosen"], matches=sorted(ids), in_existing=existing,
@@ -165,7 +211,15 @@ def evaluate(predictions, audit):
                 contact_action=sorted(ids.intersection(row["contact_action"])),
                 role_action=sorted(ids.intersection(row["role_action"])),
             )
-    return dict(counts=counts, missed_top1=focus)
+            if "visual" in row:
+                focus[clip]["visual_comparison"] = {
+                    mode: dict(added=row["visual"][mode], matched=sorted(ids.intersection(row["visual"][mode])))
+                    for mode in VISUAL_MODE_NAMES
+                }
+    report = dict(counts=counts, missed_top1=focus)
+    if visual_counts:
+        report["visual_comparison"] = visual_counts
+    return report
 
 
 def main():
@@ -176,6 +230,8 @@ def main():
     parser.add_argument("--audit-csv", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory")
     parser.add_argument("--max-added", type=int, default=3)
+    parser.add_argument("--compare-visual-only", action="store_true",
+                        help="Compare overlapping ball contact and roles, with an optional continuous scorer fallback")
     args = parser.parse_args()
     if args.max_added < 1:
         parser.error("--max-added must be at least 1")
@@ -183,7 +239,8 @@ def main():
     if out.is_relative_to(args.cached_link_run.resolve()):
         parser.error("Output must be outside the frozen Link Player run")
     handoff = json.loads(args.replayed_links.read_text())
-    predictions = replay(args.cached_link_run, args.upstream_repo.resolve(), handoff, args.max_added)
+    predictions = replay(args.cached_link_run, args.upstream_repo.resolve(), handoff, args.max_added,
+                         compare_visual=args.compare_visual_only)
     out.mkdir()
     (out / "candidate_predictions.json").write_text(json.dumps(predictions, indent=2) + "\n")
     with args.audit_csv.open(encoding="utf-8-sig", newline="") as stream:
