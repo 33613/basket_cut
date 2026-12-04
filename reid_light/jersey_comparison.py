@@ -68,3 +68,60 @@ def compare_jersey_readers(tracklets, baseline_numbers, config, model):
         )
         trace[uid] = dict(frame_groups=frame_groups, answers=answers, number=number, abstain_reason=reason)
     return parseq_numbers, ebqwen_numbers, trace
+
+
+def read_padded_jerseys(tracklets, model, *, keypoint_conf_threshold):
+    """Read two temporally separate groups of clean, wider upper-body crops."""
+    numbers, trace = {}, {}
+    for track in tracklets:
+        views = sorted(
+            (o for o in track.clean_observations(fallback_to_all=False)
+             if o.crop_rgb is not None and o.crop_rgb.size),
+            key=lambda o: o.frame_idx,
+        )
+        groups = ([], [])
+        if views:
+            middle = (views[0].timestamp_s + views[-1].timestamp_s) / 2
+            early = [o for o in views if o.timestamp_s <= middle - .06 + 1e-9]
+            late = [o for o in views if o.timestamp_s >= middle + .06 - 1e-9]
+            groups = tuple(
+                [max(bucket, key=lambda o: _padded_view_quality(o, keypoint_conf_threshold))
+                 for bucket in np.array_split(np.asarray(group, dtype=object), min(len(group), 4))]
+                if group else []
+                for group in (early, late)
+            )
+        answers = []
+        number, reason = None, "ebqwen_insufficient_distinct_frames"
+        if all(groups):
+            answers = [
+                model.predict_images([
+                    Image.fromarray(geometric_torso_crop(o.crop_rgb, shrink_x=.06, top_y=.08, bottom_y=.66))
+                    for o in group
+                ], NUMBER_PROMPT)
+                for group in groups
+            ]
+            if answers[0] == answers[1] and answers[0] in VALID_JERSEY_SET:
+                number, reason = answers[0], None
+            elif all(answer in VALID_JERSEY_SET for answer in answers):
+                reason = "ebqwen_disagreement"
+            else:
+                reason = "ebqwen_unreadable_or_invalid"
+        uid = track.track_uid
+        numbers[uid] = NumberPrediction(
+            number=number,
+            confidence=float(number is not None),
+            total_frame_count=sum(map(len, groups)),
+            abstain_reason=reason,
+        )
+        trace[uid] = dict(number=number, answers=answers, abstain_reason=reason,
+                          frame_groups=[[o.frame_idx for o in group] for group in groups])
+    return numbers, trace
+
+
+def _padded_view_quality(obs, keypoint_conf_threshold):
+    """Prefer a wide visible shoulder span without guessing front versus back."""
+    pose = obs.keypoints_xyc
+    if pose is None or len(pose) < 7 or min(pose[5, 2], pose[6, 2]) < keypoint_conf_threshold:
+        return obs.quality_score
+    span = abs(pose[5, 0] - pose[6, 0]) / obs.crop_rgb.shape[1]
+    return obs.quality_score * (1.0 + .25 * min(1.0, span))

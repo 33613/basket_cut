@@ -1301,3 +1301,93 @@ def test_kpr_subprocess_extractor_verifies_sha256_and_routes_prompts(tmp_path):
     ext_bad.repo_root = fake_repo
     with pytest.raises(CalledProcessError):
         ext_bad.extract_both_modes([track])
+
+
+def test_precision_shooter_gate_requires_clean_segment_to_keep_ball_evidence():
+    from dataclasses import replace
+
+    from reid_light.shot_precision import shooter_review_reason
+
+    track = Tracklet("scorer", "M01", "M01_001", 0, [
+        FrameObservation(f, f / 25, (0, 0, 30, 60)) for f in range(20, 30)
+    ])
+    link = dict(status="candidate", shooter_track_id=0, selection_basis="selected_target",
+                candidates=[dict(track_id=0, ball_evidence=dict(rim_anchor_source_s=1.04, action_score=.5),
+                                 evidence=[dict(source_frame_idx=f) for f in (20, 21, 22)])])
+    assert shooter_review_reason(link, track) is None
+    assert shooter_review_reason(dict(link, status="forced_top1_target"), track) == "shooter_unverified_nomination"
+    trimmed = replace(track, observations=track.observations[2:])
+    assert shooter_review_reason(link, trimmed) == "shooter_contact_lost_after_cleanup"
+    local = dict(link, selection_basis="local_ball_contact_action", inferred_rim_time_s=1.04,
+                 candidates=[dict(track_id=0, local_contact=dict(track_id=0, source_frames=[20, 21, 22]))])
+    assert shooter_review_reason(local, track) is None
+    track.metadata["shot_cut_frames"] = [26]
+    assert shooter_review_reason(link, track) == "shooter_segment_crosses_camera_cut"
+
+
+def test_padded_jersey_views_use_unshared_times_and_keep_double_zero():
+    from unittest.mock import Mock
+
+    from reid_light.jersey_comparison import read_padded_jerseys
+
+    track = Tracklet("a", "M01", "M01_001", 0, [
+        FrameObservation(f, f / 25, (0, 0, 48, 96), quality_score=1.0,
+                         is_occluded=f == 0, crop_rgb=_solid_crop((200, 0, 0)))
+        for f in (0, 1, 2, 5, 7, 8)
+    ])
+    model = Mock()
+    model.predict_images.side_effect = ["00", "00"]
+    results, trace = read_padded_jerseys([track], model, keypoint_conf_threshold=.35)
+    first, second = trace["a"]["frame_groups"]
+    assert min(second) - max(first) >= 3 and 0 not in first
+    assert results["a"].number == "00"
+    assert model.predict_images.call_args_list[0].args[0][0].size == (42, 55)
+    model.predict_images.side_effect = ["00", "0"]
+    results, _ = read_padded_jerseys([track], model, keypoint_conf_threshold=.35)
+    assert results["a"].number is None and results["a"].abstain_reason == "ebqwen_disagreement"
+
+
+def test_precision_gallery_blocks_weak_anchors_conflicts_and_encoder_disagreement():
+    from cli.shot_m01 import precision_gallery_variants
+
+    uids = ["anchor_a", "anchor_b", "weak", "query", "uncertain", "conflict", "same_winner"]
+    tracks = [Tracklet(uid, "M01", f"M01_{i:03d}", i) for i, uid in enumerate(uids)]
+    teams = {uid: TeamPrediction(0, "yellow", .8) for uid in uids}
+    teams["uncertain"] = TeamPrediction(1, "black", .59)
+    teams["conflict"] = TeamPrediction(1, "black", .8)
+    numbers = {uid: NumberPrediction(number, confidence=1.0)
+               for uid, number in zip(uids[:3], ("00", "0", "12"), strict=True)}
+    numbers["uncertain"] = NumberPrediction("2", confidence=1.0)
+    numbers["conflict"] = NumberPrediction("11", confidence=1.0)
+    padded = dict(numbers, conflict=NumberPrediction("1", confidence=1.0))
+    trace = {"conflict": {"answers": ["1", "1"]}}
+
+    def rep(x, y):
+        vec = np.array([x, y], dtype=np.float32)
+        return AppearanceRepresentation(vec, vec[None], np.ones(1))
+
+    a, b = rep(1, 0), rep(0, 1)
+    kpr_features = {uid: a for uid in uids}
+    kpr_features["anchor_b"] = b
+    siglip_features = dict(kpr_features, query=b)
+
+    primary, secondary = MatchIdentityGallery("M01"), MatchIdentityGallery("M01")
+    primary.resolve_all(tracks, teams, numbers, kpr_features)
+    secondary.resolve_all(tracks, teams, numbers, siglip_features)
+    variants = precision_gallery_variants(secondary, primary, padded, trace, {"weak": "weak_shooter"})
+    assert variants["precision-shooter"].decisions["query"].status == "auto_reid"
+    final = variants["precision-first"]
+    assert "M01:T0:#12" not in final.profiles
+    assert final.decisions["weak"].reason == "weak_shooter"
+    assert final.decisions["uncertain"].reason == "team_color_uncertain"
+    assert final.decisions["conflict"].reason == "conflicting_jersey_evidence"
+    assert final.decisions["query"].reason == "independent_appearance_disagreement"
+    assert final.decisions["same_winner"].reason == "independent_appearance_agreement"
+    assert final.decisions["same_winner"].jersey_number == "00"
+    final.assign_manual("query", team_id=0, jersey_number="0")
+    assert final.decisions["weak"].status == "pending_review"
+
+    result = primary.resolve_all(
+        tracks[:1] + tracks[-1:], teams, numbers, kpr_features, confirmation_appearances=siglip_features,
+    )
+    assert result["same_winner"].reason == "appearance_confirmation_missing_rival_or_features"

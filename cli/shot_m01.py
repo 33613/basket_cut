@@ -20,11 +20,12 @@ from cli.shot_reid import configure_local_models
 from pipeline.media import atomic_json, sha256_file
 from reid_light.config import load_config
 from reid_light.eval.m01_gallery import _tube_overlap, _visible_boxes_near_goal, load_m01_events
-from reid_light.jersey_comparison import compare_jersey_readers
+from reid_light.jersey_comparison import compare_jersey_readers, read_padded_jerseys
 from reid_light.kpr import KPRSubprocessExtractor
 from reid_light.pipeline import LightHighlightIdentityPipeline
 from reid_light.review_model import EBARDReviewModel
 from reid_light.schemas import NumberPrediction, VALID_JERSEY_SET
+from reid_light.shot_precision import shooter_review_reason
 from reid_light.shot_selection import stronger_earlier_control
 from reid_light.step0_detector_tracker import load_motip_tracks_jsonl
 from reid_light.step4_appearance_reid import TrackletAppearanceExtractor
@@ -391,6 +392,8 @@ def summarize(rows):
         identity_assigned_on_correct_segment=assigned_on_correct_segment,
         identity_unassigned_on_correct_segment=segments - assigned_on_correct_segment,
         identity_wrong_on_correct_segment=assigned_on_correct_segment - correct,
+        assigned_on_wrong_segment=sum(r["identity_assigned"] and not r["reid_segment_correct"] for r in scorable),
+        assigned_unscorable=sum(r["identity_assigned"] for r in rows if not r["gt_scorable"]),
         direct_numbers_read_on_correct_segment=direct_read,
         direct_numbers_correct_on_correct_segment=direct_correct,
         direct_numbers_wrong_on_correct_segment=direct_read - direct_correct,
@@ -416,12 +419,17 @@ def build_ocr_assisted_gallery(baseline):
     return alternative
 
 
-def gallery_with_numbers(baseline, numbers, *, ebqwen=False, appearances=None):
+def gallery_with_numbers(
+    baseline, numbers, *, ebqwen=False, appearances=None, review_reasons=None,
+    confirmation_appearances=None,
+):
     alternative = MatchIdentityGallery(baseline.match_id, baseline.cfg)
     alternative.resolve_all(
         list(baseline.tracklets.values()), baseline.teams, numbers,
         baseline.appearances if appearances is None else appearances,
         cannot_link=baseline.cannot_link,
+        review_reasons=review_reasons,
+        confirmation_appearances=confirmation_appearances,
     )
     if ebqwen:
         for decision in alternative.decisions.values():
@@ -484,6 +492,34 @@ def gallery_with_kpr(baseline, extractor):
         gallery_with_appearances(baseline, rep_none),
         gallery_with_appearances(baseline, rep_kp) if rep_kp is not None else None,
     )
+
+
+def precision_gallery_variants(baseline, kpr, padded_numbers, padded_trace, shooter_flags):
+    """Compare progressively stricter changes against the same raw scorer nominations."""
+    views = gallery_with_numbers(
+        kpr, padded_numbers, ebqwen=True, review_reasons=shooter_flags,
+    )
+    final_flags = dict(shooter_flags)
+    for uid in kpr.tracklets:
+        team = kpr.teams.get(uid)
+        if team is not None and team.team_id is not None and team.confidence < 0.60:
+            final_flags.setdefault(uid, "team_color_uncertain")
+        valid_reads = set(padded_trace.get(uid, {}).get("answers", [])) & VALID_JERSEY_SET
+        original = kpr.numbers.get(uid)
+        if original is not None and original.number is not None:
+            valid_reads.add(original.number)
+        if len(valid_reads) > 1:
+            final_flags.setdefault(uid, "conflicting_jersey_evidence")
+    return {
+        "precision-shooter": gallery_with_numbers(
+            kpr, kpr.numbers, ebqwen=True, review_reasons=shooter_flags,
+        ),
+        "precision-views": views,
+        "precision-first": gallery_with_numbers(
+            kpr, padded_numbers, ebqwen=True, review_reasons=final_flags,
+            confirmation_appearances=baseline.appearances,
+        ),
+    }
 
 
 def write_m01_scores(out, rows):
@@ -618,7 +654,7 @@ def run_m01(args, events, out):
     kpr_prompt = None
     if args.compare_ocr_assistance:
         variants["ocr-assisted"] = build_ocr_assisted_gallery(gallery)
-    if args.compare_ebqwen is not None:
+    if args.compare_ebqwen is not None and not args.compare_precision_first:
         model = EBARDReviewModel(
             model_path=args.compare_ebqwen, processor_path=args.ebqwen_processor, device=args.device,
         )
@@ -647,6 +683,23 @@ def run_m01(args, events, out):
             kpr_prompt = kpr_extractor.prompt_diagnostics
             if prompted_gallery is not None:
                 variants["ebqwen-kpr-kp"] = prompted_gallery
+    if args.compare_precision_first:
+        shooter_flags = {
+            uid: reason for uid, track in gallery.tracklets.items()
+            if (reason := shooter_review_reason(found[track.clip_id][0], track)) is not None
+        }
+        ocr_tracks = [t for uid, t in gallery.tracklets.items()
+                      if uid not in shooter_flags and uid in gallery.teams and not gallery.teams[uid].is_referee]
+        model = EBARDReviewModel(
+            model_path=args.compare_ebqwen, processor_path=args.ebqwen_processor, device=args.device,
+        )
+        padded_numbers, padded_trace = read_padded_jerseys(
+            ocr_tracks, model, keypoint_conf_threshold=cfg.step1_clean.keypoint_conf_threshold,
+        )
+        atomic_json(out / "precision-views" / "jersey_reads.json", padded_trace)
+        variants.update(precision_gallery_variants(
+            gallery, variants["ebqwen-kpr"], padded_numbers, padded_trace, shooter_flags,
+        ))
     for name, variant in variants.items():
         pipe.export_gallery_report(variant, out / name / "gallery_report.json", scorer_clip_ids=by_id)
     nominations = {clip: dict(
@@ -723,6 +776,24 @@ def run_m01(args, events, out):
             variant_rows.get("ebqwen-osnet"),
             **extra,
         )
+    if args.compare_precision_first:
+        summary["precision_first_comparison"] = {}
+        reference_name = "ebqwen-kpr"
+        for name in ("precision-shooter", "precision-views", "precision-first"):
+            comparison = compare_m01_scores(out / name, variant_rows[reference_name], variant_rows[name])
+            comparison["reference"] = reference_name
+            comparison["pending_reasons"] = dict(Counter(
+                r["reid_reason"] for r in variant_rows[name] if r["reid_status"] == "pending_review"
+            ))
+            new_rows = {r["clip"]: r for r in variant_rows[name]}
+            comparison["gained_wrong"] = [
+                r["clip"] for r in variant_rows[reference_name]
+                if new_rows[r["clip"]]["end_to_end_correct"] is False
+                and new_rows[r["clip"]]["identity_assigned"]
+                and (not r["identity_assigned"] or r["end_to_end_correct"])
+            ]
+            summary["precision_first_comparison"][name] = comparison
+            reference_name = name
     if kpr_prompt is not None:
         summary["kpr_prompt"] = kpr_prompt
     atomic_json(out / "m01_summary.json", summary)
@@ -746,6 +817,8 @@ def main():
                         help="Use nominations and their exact windows from offline rim re-anchoring")
     parser.add_argument("--segment-policy", choices=("original", "through-rim", "through-rim-contact"), default="original",
                         help="Extend continuous tracks through their rim anchor, optionally using the inferred rim for local contacts")
+    parser.add_argument("--compare-precision-first", action="store_true",
+                        help="Compare shooter review gates, padded jersey views and dual-encoder confirmation")
     parser.add_argument("--compare-ocr-assistance", action="store_true",
                         help="Compare OCR-assisted matching using the same extracted track evidence")
     parser.add_argument("--compare-ebqwen", type=Path,
@@ -783,7 +856,10 @@ def main():
     has_alt_encoder = args.osnet_weights is not None or args.kpr_checkpoint is not None
     if (args.cached_ebqwen_run is not None) != has_alt_encoder:
         parser.error("--cached-ebqwen-run requires --osnet-weights and/or --kpr-checkpoint")
-    if args.cached_ebqwen_run and args.compare_ebqwen is not None:
+    if args.compare_precision_first:
+        if not (args.replayed_links and args.cached_ebqwen_run and args.kpr_checkpoint and args.compare_ebqwen):
+            parser.error("Precision comparison requires replayed links, cached EBQwen, KPR, and local EBQwen")
+    elif args.cached_ebqwen_run and args.compare_ebqwen is not None:
         parser.error("Choose either new EBQwen inference or cached EBQwen reads")
     if args.compare_ebqwen is not None:
         for path in (args.compare_ebqwen, args.ebqwen_processor):

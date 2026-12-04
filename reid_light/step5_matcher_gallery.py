@@ -179,6 +179,8 @@ class MatchIdentityGallery:
         self.profiles: dict[str, PlayerProfile] = {}
         self.decisions: dict[str, AssignmentDecision] = {}
         self.pending_clusters: dict[str, list[str]] = {}
+        self._review_reasons: dict[str, str] = {}
+        self._confirmation_appearances: dict[str, AppearanceRepresentation] | None = None
 
     @staticmethod
     def make_player_id(match_id: str, team_id: int, jersey_number: str) -> str:
@@ -201,14 +203,17 @@ class MatchIdentityGallery:
                 return True
         return False
 
-    def _refresh_profile_prototypes(self, profile: PlayerProfile) -> None:
+    def _refresh_profile_prototypes(
+        self, profile: PlayerProfile, *, appearances: dict[str, AppearanceRepresentation] | None = None,
+    ) -> None:
+        source = self.appearances if appearances is None else appearances
         all_vecs: list[np.ndarray] = []
         all_vis: list[np.ndarray] = []
         best_thumb = profile.best_thumbnail_rgb
         best_qual = -1.0
 
         for uid in profile.anchor_track_uids:
-            rep = self.appearances.get(uid)
+            rep = source.get(uid)
             if rep is not None:
                 for vec in rep.frame_embeddings:
                     all_vecs.append(vec)
@@ -216,7 +221,7 @@ class MatchIdentityGallery:
                     for vis in rep.frame_part_visibility:
                         all_vis.append(vis)
             t = self.tracklets.get(uid)
-            if t is not None:
+            if appearances is None and t is not None:
                 for obs in t.clean_observations():
                     if obs.crop_rgb is not None and obs.quality_score > best_qual:
                         best_qual = obs.quality_score
@@ -279,12 +284,18 @@ class MatchIdentityGallery:
         *,
         cannot_link: set[tuple[str, str]] | None = None,
         verified_track_uids: frozenset[str] = frozenset(),
+        review_reasons: dict[str, str] | None = None,
+        confirmation_appearances: dict[str, AppearanceRepresentation] | None = None,
     ) -> dict[str, AssignmentDecision]:
         """Run full Two-Pass resolution + Pending Review clustering across the match."""
         self.tracklets = {t.track_uid: t for t in tracklets}
         self.teams = dict(teams)
         self.numbers = dict(numbers)
         self.appearances = dict(appearances)
+        self._review_reasons = dict(review_reasons or {})
+        self._confirmation_appearances = (
+            dict(confirmation_appearances) if confirmation_appearances is not None else None
+        )
         self.cannot_link = {
             (a, b) if a < b else (b, a) for a, b in (cannot_link or set()) if a != b
         }
@@ -297,7 +308,8 @@ class MatchIdentityGallery:
         anchor_candidates = [
             t.track_uid
             for t in tracklets
-            if teams.get(t.track_uid) is not None
+            if t.track_uid not in self._review_reasons
+            and teams.get(t.track_uid) is not None
             and not teams[t.track_uid].is_referee
             and teams[t.track_uid].team_id is not None
             and numbers.get(t.track_uid) is not None
@@ -358,7 +370,7 @@ class MatchIdentityGallery:
 
     def _run_pass2_and_pass3(self) -> None:
         """Match unresolved player tracklets against same-team profiles and cluster leftovers."""
-        if self.cfg.use_same_shot_continuity:
+        if self.cfg.use_same_shot_continuity and self._confirmation_appearances is None:
             self._assign_same_shot_continuations()
         unresolved = [
             uid
@@ -371,9 +383,26 @@ class MatchIdentityGallery:
         self.pending_clusters.clear()
         still_pending_by_team: dict[int, list[str]] = defaultdict(list)
         proposed_assignments: list[AssignmentDecision] = []
+        confirmation_profiles = {}
+        if self._confirmation_appearances is not None:
+            for pid, profile in self.profiles.items():
+                reference = PlayerProfile(
+                    pid, profile.match_id, profile.team_id, profile.jersey_number,
+                    anchor_track_uids=profile.anchor_track_uids,
+                )
+                self._refresh_profile_prototypes(reference, appearances=self._confirmation_appearances)
+                confirmation_profiles[pid] = reference
 
         for uid in sorted(unresolved):
             team_pred = self.teams.get(uid)
+            if uid in self._review_reasons:
+                cid = f"PENDING-GATE-{uid}"
+                self.pending_clusters[cid] = [uid]
+                self.decisions[uid] = AssignmentDecision(
+                    uid, "pending_review", team_id=team_pred.team_id if team_pred else None,
+                    pending_cluster_id=cid, reason=self._review_reasons[uid],
+                )
+                continue
             if team_pred is None or team_pred.team_id is None:
                 cid = f"PENDING-UNKNOWN-{uid}"
                 self.pending_clusters[cid] = [uid]
@@ -463,6 +492,13 @@ class MatchIdentityGallery:
                     accepted = True
                     reason = "two_verified_reference_clips"
 
+            if accepted and self._confirmation_appearances is not None:
+                reject_reason = self._appearance_confirmation_rejection(
+                    uid, best_pid, compatible_profiles, confirmation_profiles,
+                )
+                accepted = reject_reason is None
+                reason = "independent_appearance_agreement"
+
             if accepted:
                 target_prof = self.profiles[best_pid]
                 proposed_assignments.append(AssignmentDecision(
@@ -485,7 +521,7 @@ class MatchIdentityGallery:
                     best_distance=best_d,
                     second_distance=second_d,
                     margin=margin,
-                    reason=reject_reason,
+                    reason=reject_reason or "",
                     candidate_rankings=ranked[:5],
                 )
                 still_pending_by_team[team_id].append(uid)
@@ -521,6 +557,21 @@ class MatchIdentityGallery:
                 for u in members:
                     self.decisions[u].pending_cluster_id = cid
 
+    def _appearance_confirmation_rejection(self, uid, best_pid, profiles, reference_profiles):
+        """The second encoder must rank the same winner against the same rival set."""
+        query = self._confirmation_appearances.get(uid)
+        references = [reference_profiles[p.player_id] for p in profiles]
+        if (query is None or len(references) < 2
+                or any(p.prototype_embeddings is None for p in references)):
+            return "appearance_confirmation_missing_rival_or_features"
+        ranked = sorted((track_to_profile_distance(query, p), p.player_id) for p in references)
+        distance, winner = ranked[0]
+        margin = ranked[1][0] - distance
+        if (winner != best_pid or not np.isfinite(distance) or not np.isfinite(margin)
+                or distance > self.cfg.abs_cosine_dist_threshold or margin < 0.005):
+            return "independent_appearance_disagreement"
+        return None
+
     def _assign_same_shot_continuations(self) -> None:
         sources = {uid: d.player_id for uid, d in self.decisions.items()
                    if d.player_id is not None and d.status in {"anchor", "manual"}}
@@ -532,6 +583,8 @@ class MatchIdentityGallery:
                 if source in sources:
                     proposals[target][sources[source]] = source
         for uid, candidates in sorted(proposals.items()):
+            if uid in self._review_reasons:
+                continue
             current = self.decisions.get(uid)
             if len(candidates) != 1 or (current is not None and current.status != "pending_review"):
                 continue
