@@ -186,27 +186,43 @@ print(json.dumps(dict(motip=str(settings.motip_checkpoint), action=str(settings.
         yield handoff
 
 
-def shooter_observations(track, begin, end, *, extension_end=None, max_tracking_gap_s=.25):
+def shooter_observations(
+    track, begin, end, *, extension_start=None, extension_end=None, max_tracking_gap_s=.25,
+):
     """Extend a shooter segment only along continuous observations of the same MOTIP track."""
     selected = [obs for obs in track.observations if begin <= obs.frame_idx <= end]
-    if not selected or extension_end is None or extension_end <= end:
+    if not selected:
         return selected
 
     cuts = track.metadata.get("shot_cut_frames", ())
-    for obs in track.observations:
-        if not end < obs.frame_idx <= extension_end:
-            continue
-        prev = selected[-1]
+
+    def continuous(prev, obs):
         if (obs.timestamp_s - prev.timestamp_s > max_tracking_gap_s + 1e-9
                 or any(prev.frame_idx < cut <= obs.frame_idx for cut in cuts)):
-            break
+            return False
         a, b = prev.bbox_xyxy, obs.bbox_xyxy
         move = math.hypot((a[0] + a[2] - b[0] - b[2]) / 2,
                           (a[1] + a[3] - b[1] - b[3]) / 2)
         scale = max(1, math.hypot(a[2] - a[0], a[3] - a[1]))
-        if move / scale / (obs.frame_idx - prev.frame_idx) > 1.5:
-            break
-        selected.append(obs)
+        return move / scale / (obs.frame_idx - prev.frame_idx) <= 1.5
+
+    if extension_start is not None and extension_start < begin:
+        prefix = []
+        for obs in reversed(track.observations):
+            if not extension_start <= obs.frame_idx < begin:
+                continue
+            next_obs = prefix[-1] if prefix else selected[0]
+            if not continuous(obs, next_obs):
+                break
+            prefix.append(obs)
+        selected = list(reversed(prefix)) + selected
+    if extension_end is not None and extension_end > end:
+        for obs in track.observations:
+            if not end < obs.frame_idx <= extension_end:
+                continue
+            if not continuous(selected[-1], obs):
+                break
+            selected.append(obs)
     return selected
 
 
@@ -279,10 +295,12 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
         crop_track_ids=frozenset({tid}),
     )
     # Keep full MOTIP box context for overlap and independent tracking evaluation.
+    extension_start = None
     extension_end = None
     extension_source = None
-    if segment_policy in {"through-rim", "through-rim-contact"}:
-        rim = (candidate.get("ball_evidence") or {}).get("rim_anchor_source_s")
+    ball = candidate.get("ball_evidence") or {}
+    if segment_policy in {"through-rim", "through-rim-contact", "through-rim-precontact"}:
+        rim = ball.get("rim_anchor_source_s")
         extension_source = "candidate_rim_anchor"
         local_contact = candidate.get("local_contact") or {}
         if (rim is None and segment_policy == "through-rim-contact"
@@ -291,16 +309,24 @@ def load_link_event(run_dir, timeline, source_meta, event, dest, *, decode_crops
             extension_source = "inferred_rim_after_local_contact"
         if isinstance(rim, (int, float)) and math.isfinite(rim) and peak is not None and rim >= peak:
             extension_end = min(window_end - 1, math.ceil((rim + segment_padding_s) * fps))
+    if (segment_policy == "through-rim-precontact" and link.get("selection_basis") == "selected_target"
+            and link.get("status") == "candidate"):
+        contact = ball.get("contact_interval_source_s") or []
+        if contact and isinstance(contact[0], (int, float)) and math.isfinite(contact[0]):
+            extension_start = max(window_start, math.floor((contact[0] - segment_padding_s) * fps + 1e-6))
     scoped = []
     for track in tracks:
         if not track.is_target_scorer:
             scoped.append(track)
             continue
         observations = shooter_observations(
-            track, begin, end, extension_end=extension_end, max_tracking_gap_s=max_tracking_gap_s,
+            track, begin, end, extension_start=extension_start, extension_end=extension_end,
+            max_tracking_gap_s=max_tracking_gap_s,
         )
         if not observations:
             raise ValueError(f"{clip}: no MOTIP observations for the nominated shooter segment")
+        if extension_start is not None:
+            link["reid_input_precontact_extended"] = observations[0].frame_idx < begin
         link["reid_input_extended"] = observations[-1].frame_idx > end
         if link["reid_input_extended"]:
             link["reid_input_extension_source"] = extension_source
@@ -353,6 +379,7 @@ def score_clip(event, link, raw_tracks, gallery, *, reid_input=None):
         reid_segment_matched_frames=segment[1],
         reid_segment_correct=segment[2] if gt_scorable else None,
         reid_input_extended=link.get("reid_input_extended", False),
+        reid_input_precontact_extended=link.get("reid_input_precontact_extended", False),
         reid_segment_start_frame=selected.start_frame if selected else None,
         reid_segment_end_frame=selected.end_frame if selected else None,
         reid_status=decision.status if decision else None,
@@ -707,6 +734,7 @@ def run_m01(args, events, out):
         selected=link["shooter_track_id"], basis=link.get("selection_basis"),
         inferred_rim_time_s=link.get("inferred_rim_time_s"),
         reid_input_extended=link.get("reid_input_extended", False),
+        reid_input_precontact_extended=link.get("reid_input_precontact_extended", False),
         reid_input_extension_source=link.get("reid_input_extension_source"),
     ) for clip, (link, _, _) in found.items()}
     atomic_json(out / "m01_nominations.json", nominations)
@@ -734,6 +762,8 @@ def run_m01(args, events, out):
         "replayed_links": str(args.replayed_links.resolve()) if args.replayed_links else None,
         "segment_policy": args.segment_policy,
         "extended_reid_inputs": sum(n["reid_input_extended"] for n in nominations.values()),
+        "extended_precontact_clips": [clip for clip, n in nominations.items()
+                                      if n["reid_input_precontact_extended"]],
         "extended_local_contact_clips": [clip for clip, n in nominations.items()
                                          if n["reid_input_extension_source"] == "inferred_rim_after_local_contact"],
         "cached_link_run": str(args.cached_link_run.resolve()) if args.cached_link_run else None,
@@ -815,8 +845,9 @@ def main():
                         default="upstream")
     parser.add_argument("--replayed-links", type=Path,
                         help="Use nominations and their exact windows from offline rim re-anchoring")
-    parser.add_argument("--segment-policy", choices=("original", "through-rim", "through-rim-contact"), default="original",
-                        help="Extend continuous tracks through their rim anchor, optionally using the inferred rim for local contacts")
+    parser.add_argument("--segment-policy", choices=("original", "through-rim", "through-rim-contact",
+                                                    "through-rim-precontact"), default="original",
+                        help="Extend continuous tracks around the rim or contact evidence")
     parser.add_argument("--compare-precision-first", action="store_true",
                         help="Compare shooter review gates, padded jersey views and dual-encoder confirmation")
     parser.add_argument("--compare-ocr-assistance", action="store_true",

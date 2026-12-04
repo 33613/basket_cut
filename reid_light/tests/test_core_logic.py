@@ -538,6 +538,12 @@ def test_m01_through_rim_keeps_same_continuous_track():
     track.observations[3].bbox_xyxy = (410, 10, 430, 70)
     extended = shooter_observations(track, 245, 250, extension_end=270)
     assert [o.frame_idx for o in extended] == [246, 250, 253]
+    track.metadata["shot_cut_frames"] = (248,)
+    earlier = shooter_observations(track, 250, 253, extension_start=240)
+    assert [o.frame_idx for o in earlier] == [250, 253]
+    track.metadata.clear()
+    earlier = shooter_observations(track, 250, 253, extension_start=240, max_tracking_gap_s=.05)
+    assert [o.frame_idx for o in earlier] == [250, 253]
 
 
 def test_contact_through_rim_uses_frozen_observed_rim_and_stops_at_track_gap(tmp_path):
@@ -578,6 +584,21 @@ def test_contact_through_rim_uses_frozen_observed_rim_and_stops_at_track_gap(tmp
     assert new["reid_input_extension_source"] == "inferred_rim_after_local_contact"
     assert load("through-rim-contact", dict(manifest, inferred_rim_time_s=None))[1].end_frame == 119
     assert load("through-rim-contact", dict(manifest, link=dict(manifest["link"], selection_basis="action_reference")))[1].end_frame == 119
+
+    selected = dict(
+        manifest["link"], selection_basis="selected_target", status="candidate",
+        trajectory=dict(source_start_frame=114, source_end_frame_inclusive=119),
+        candidates=[dict(track_id=4, peak_source_time_s=2.38,
+                         ball_evidence=dict(contact_interval_source_s=[2.28, 2.38], rim_anchor_source_s=2.8))],
+    )
+    original, original_track = load("through-rim", dict(manifest, link=selected))
+    padded, padded_track = load("through-rim-precontact", dict(manifest, link=selected))
+    assert original_track.start_frame == 114 and padded_track.start_frame == 105
+    assert padded["reid_input_precontact_extended"]
+    assert original_track.end_frame == padded_track.end_frame == 129
+    assert original_track.event_frame_idx == padded_track.event_frame_idx
+    assert load("through-rim-precontact", manifest)[1].end_frame == 119
+    assert load("through-rim-precontact", dict(manifest, link=dict(selected, status="forced_top1_target")))[1].start_frame == 114
 
 
 def test_step1_overlap_and_id_switch_split():
