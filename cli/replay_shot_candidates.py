@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from cli.replay_m01_selection import verify_cached_selector
+from cli.replay_m01_selection import apply_release_flight, verify_cached_selector
 from reid_light.shot_contact import collect_raw_shot_contacts
 from reid_light.shot_selection import FIELD_SHOT_LABELS, FREE_THROW_LABEL
 
@@ -91,21 +91,49 @@ def visual_candidates(contacts, roles_by_track, role_index, role_support, peaks,
                 paired_evidence=paired, scorer_tracks=sorted(scorer))
 
 
-def replay(cache, upstream, handoff, limit, *, compare_visual=False):
+TOP1_MODES = ("visual_contact_role", "visual_contact_or_free_throw")
+WEAK_NOMINATIONS = frozenset(("action_evidence", "action_reference", "weak_shot_action", "visible_track_only"))
+
+
+def visual_promotion(link, visual, roles_by_track, peaks, *, allow_scorer):
+    """Choose a unique supported alternative only when the incumbent is an action/visibility fallback."""
+    if link.get("selection_basis") not in WEAK_NOMINATIONS:
+        return None
+    paired = visual["paired_evidence"]
+    if len(paired) == 1:
+        tid, support = next(iter(paired.items()))
+        frames = support["contact_frames"]
+        basis = "visual_contact_role"
+    elif allow_scorer and not paired and len(visual["scorer_tracks"]) == 1:
+        tid = visual["scorer_tracks"][0]
+        if peaks.get(tid, {}).get("label") != FREE_THROW_LABEL:
+            return None
+        frames = [o["source_frame_idx"] for o in roles_by_track[tid]["scorer"]["observations"]]
+        basis = "visual_free_throw_scorer"
+    else:
+        return None
+    return (tid, frames, basis) if tid != link["shooter_track_id"] else None
+
+
+def replay(cache, upstream, handoff, limit, *, compare_visual=False, compare_top1=False):
     sys.path.insert(0, str(upstream))
     from contracts.schema import read_jsonl
     from contracts.tracks import load_tracks
     from pipeline.media import sha256_file
+    from pipeline.player_link.events import LinkOptions
+    from pipeline.player_link.evidence import track_segment
     from pipeline.player_link.roles import match_roles, role_support
 
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
     if revision != handoff["upstream_commit"] or handoff["selection_policy"] != "reanchored-contact-rescue":
         raise ValueError("Expected the original upstream commit and frozen contact-rescue handoff")
     predictions = {}
+    handoffs = {mode: {} for mode in TOP1_MODES} if compare_top1 else {}
     for path in sorted((cache / "link").glob("[0-9]*-[0-9]*/protocol.json")):
         verify_cached_selector(path.parent, upstream, revision)
         protocol = json.loads(path.read_text())
-        action_floor = protocol["options"]["score_threshold"]
+        options = LinkOptions(**protocol["options"]).validate()
+        action_floor = options.score_threshold
         for event in protocol["events"]:
             clip = event["event_id"]
             if clip in predictions:
@@ -131,6 +159,10 @@ def replay(cache, upstream, handoff, limit, *, compare_visual=False):
             predictions[clip] = row
             if compare_visual:
                 row["visual"] = {name: [] for name in VISUAL_MODE_NAMES}
+            if compare_top1:
+                row["top1"] = {mode: chosen for mode in TOP1_MODES}
+                for events in handoffs.values():
+                    events[clip] = frozen
             if rim is None:
                 continue
 
@@ -165,15 +197,31 @@ def replay(cache, upstream, handoff, limit, *, compare_visual=False):
                     contacts, roles_by_track, role_index, role_support, peaks, rim=rim, existing=set(current),
                     limit=limit,
                 )
+            if compare_top1:
+                for i, (mode, events) in enumerate(handoffs.items()):
+                    proposal = visual_promotion(link, row["visual"], roles_by_track, peaks, allow_scorer=bool(i))
+                    if proposal is None:
+                        continue
+                    tid, frames, basis = proposal
+                    candidate = dict(track_id=tid, peak_frame=frames[-1] - start, peak_source_time_s=frames[-1] / fps,
+                                     action_interval_source_s=[frames[0] / fps, frames[-1] / fps],
+                                     visual_support_frames=frames)
+                    if basis == "visual_contact_role":
+                        candidate["role_contact_evidence"] = row["visual"]["paired_evidence"][tid]
+                    span = track_segment(candidate, tracks, fps, dict(event, goal_time_s=rim), options)
+                    promoted = apply_release_flight(link, candidate, span, start, basis=basis)
+                    events[clip] = dict(frozen, link=promoted)
+                    row["top1"][mode] = tid
     if not predictions or predictions.keys() != handoff["events"].keys():
         raise ValueError("Cache and handoff must contain the same non-empty clip set")
-    return predictions
+    return predictions, handoffs
 
 
 def evaluate(predictions, audit):
     counts = defaultdict(Counter)
     focus = {}
     visual_counts = defaultdict(lambda: defaultdict(Counter))
+    top1_counts = defaultdict(lambda: defaultdict(lambda: dict(correct=0, changed=0, gained=[], lost=[])))
     for clip, row in predictions.items():
         truth = audit[clip]
         if truth["gt_scorable"] != "True":
@@ -191,6 +239,14 @@ def evaluate(predictions, audit):
             c["expanded_pool_correct"] += existing or recovered
             c["new_candidates"] += len(row["added"])
             c["still_missing_with_motip"] += bool(ids) and not (existing or recovered)
+            for mode, selected in row.get("top1", {}).items():
+                v = top1_counts[key][mode]
+                v["correct"] += selected in ids
+                v["changed"] += selected != row["chosen"]
+                if selected in ids and row["chosen"] not in ids:
+                    v["gained"].append(clip)
+                elif selected not in ids and row["chosen"] in ids:
+                    v["lost"].append(clip)
             if "visual" in row:
                 pools = {"action_gated": row["added"], **{mode: row["visual"][mode] for mode in VISUAL_MODE_NAMES}}
                 for mode, additions in pools.items():
@@ -219,6 +275,8 @@ def evaluate(predictions, audit):
     report = dict(counts=counts, missed_top1=focus)
     if visual_counts:
         report["visual_comparison"] = visual_counts
+    if top1_counts:
+        report["visual_top1_comparison"] = top1_counts
     return report
 
 
@@ -232,6 +290,8 @@ def main():
     parser.add_argument("--max-added", type=int, default=3)
     parser.add_argument("--compare-visual-only", action="store_true",
                         help="Compare overlapping ball contact and roles, with an optional continuous scorer fallback")
+    parser.add_argument("--compare-visual-top1", action="store_true",
+                        help="Test guarded shooter promotion and export handoffs for shot_m01")
     args = parser.parse_args()
     if args.max_added < 1:
         parser.error("--max-added must be at least 1")
@@ -239,10 +299,15 @@ def main():
     if out.is_relative_to(args.cached_link_run.resolve()):
         parser.error("Output must be outside the frozen Link Player run")
     handoff = json.loads(args.replayed_links.read_text())
-    predictions = replay(args.cached_link_run, args.upstream_repo.resolve(), handoff, args.max_added,
-                         compare_visual=args.compare_visual_only)
+    predictions, handoffs = replay(
+        args.cached_link_run, args.upstream_repo.resolve(), handoff, args.max_added,
+        compare_visual=args.compare_visual_only or args.compare_visual_top1, compare_top1=args.compare_visual_top1,
+    )
     out.mkdir()
     (out / "candidate_predictions.json").write_text(json.dumps(predictions, indent=2) + "\n")
+    for mode, events in handoffs.items():
+        variant = dict(handoff, events=events, selection_policy="reanchored-" + mode.replace("_", "-"))
+        (out / f"{mode}_links.json").write_text(json.dumps(variant, indent=2) + "\n")
     with args.audit_csv.open(encoding="utf-8-sig", newline="") as stream:
         audit = {row["clip"]: row for row in csv.DictReader(stream)}
     if audit.keys() != predictions.keys():
