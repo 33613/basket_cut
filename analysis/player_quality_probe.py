@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 
+import numpy as np
 from PIL import Image
 
 from pipeline.identity.player_evidence import assessment_provenance, parse_assessment
@@ -15,11 +16,29 @@ from pipeline.media import atomic_json, sha256_file
 from workflows.tracklet_bootstrap import folder, load_manifest
 
 
+def array(value):
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().float().numpy()
+    return np.asarray(value)
+
+
+def reconstruct_video(pixels, grid, *, patch_size, temporal_patch_size, merge_size):
+    """Undo Qwen3 visual patch packing for a single processor input."""
+    t, h, w = (int(v) for v in grid)
+    p, tp, m = patch_size, temporal_patch_size, merge_size
+    if min(t, h, w, p, tp, m) <= 0 or h % m or w % m:
+        raise ValueError("Invalid Qwen3 video grid or patch settings")
+    values = array(pixels)
+    if values.shape != (t * h * w, 3 * tp * p * p):
+        raise ValueError(f"Unexpected Qwen3 video tensor shape: {values.shape}")
+    if not np.isfinite(values).all():
+        raise ValueError("Video input contains nonfinite pixels")
+    return values.reshape(t, h // m, w // m, m, m, 3, tp, p, p).transpose(
+        0, 6, 5, 1, 3, 7, 2, 4, 8).reshape(t * tp, 3, h * p, w * p)
+
+
 def save_image_inputs(processor, inputs, output):
     """Invert Qwen patch packing to audit the actual resized, normalized input."""
-    import numpy as np
-    from analysis.segmentation_diagnostic import array, reconstruct_video
-
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     grids = array(inputs["image_grid_thw"]).astype(int).tolist()

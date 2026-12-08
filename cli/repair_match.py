@@ -15,7 +15,7 @@ def main():
     parser.add_argument('--wait', action='store_true', help='Wait for the active match controller to release its lock')
     args = parser.parse_args()
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     root = args.output_dir.resolve()
     if not (root / 'results/batch_manifest.json').is_file():

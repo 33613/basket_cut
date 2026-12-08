@@ -1,6 +1,6 @@
-# 单张 RTX 4090 部署与验收
+# 单卡 GPU 算法环境与验证
 
-本说明面向 Linux、24 GB 显存的单张 RTX 4090。GPU 安装命令依据保留的上游项目安装说明整理；尚未在目标机器执行，不应把 CPU 自检当作 GPU 验收。
+本页列出运行算法所需的模型环境与文件。MOTIP 算子编译示例使用计算能力 8.9，其他 GPU 按实际架构调整。
 
 ## 1. 系统与控制环境
 
@@ -14,7 +14,7 @@ ffmpeg -version
 bash tools/setup_control.sh
 ```
 
-每个模型使用独立 Conda 环境，避免 MMCV、KPR 和 Transformers 的依赖互相覆盖。阶段串行运行，一次只加载一个模型。不要启动另一个 GPU 批处理或常驻 Qwen 服务与本队列竞争显存。
+可按模型隔离 Python 环境，避免 MMCV、KPR 和 Transformers 的依赖冲突。KPR 环境用于外观对照。
 
 ## 2. MOTIP
 
@@ -85,75 +85,13 @@ conda run -n basket-action python -m pip install --no-deps -e MMAction2
 
 从 [SlowFast MultiSports 模型说明](../MMAction2/configs/detection/slowfast/README.md) 获取相应动作检测权重，保存为 `runtime/models/action/slowfast_multisports.pth`。不是仅有 Kinetics 预训练的动作分类权重。
 
-## 5. 本地 Qwen3-VL 视觉模型
+## 5. RF-DETR 与射手重识别
 
-统一使用 `Qwen3-VL-8B-Instruct` 处理号码图片和有帧数限制的视频窗口。CUDA 上优先 BF16，不支持时 FP16，使用 SDPA。长视频切分采用分窗口粗看与边界复核，操作见 [完整流程](workflow.md)。
+- RF-DETR 的 Python 依赖见 [requirements-ball.txt](../requirements-ball.txt)。将篮球检测权重通过 `--ball-checkpoint` 传给 [Link Player](link-player.md)。独立解释器由 `--ball-python` 指定。
+- 重识别依赖见 [requirements-shot.txt](../requirements-shot.txt)，需配套可运行的 PyTorch。运行方本地提供 SigLIP、可读性模型、号码识别模型和配置所需权重。EBQwen 双组读号需要 EBQwen 权重与对应的 Qwen2.5-VL 处理器，参数见 [Shot 回放](shot-algorithm.md)。
 
-独立环境使用 Python 3.10、torch 2.6.0、torchvision 0.21.0 和 transformers 4.57.1。先验证解释器可执行，再安装依赖。
-```bash
-conda create -n basket-qwen3 python=3.10 -y
-conda run -n basket-qwen3 python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
-conda run -n basket-qwen3 python -m pip install -r requirements-qwen.txt
-```
+## 6. 本地运行参数
 
-视频由官方processor读取原始本地窗口并保留解码器提供的FPS/采样帧索引。该固定版本优先torchcodec（若安装），否则使用torchvision/PyAV；推荐新环境不安装torchcodec，使用与torch2.6匹配的torchvision0.21及PyAV14.2.0，避免额外FFmpeg共享库/ABI配置。依赖文件将PyAV固定为14.2.0并只允许其二进制wheel；14.3/14.4缺少Python3.10 Linux wheel，宽泛的14.x版本范围会触发源码编译并要求FFmpeg开发库。若镜像缺少14.2.0的wheel，应从官方PyPI补齐，不退回源码编译。不要传已经被该版本忽略的 `video_load_backend` 参数来声称强制切换了解码器。
+[环境变量示例](../.env.example)用于指定算法资源目录。MOTIP 和 SlowFast 可分别使用 `BASKET_MOTIP_PYTHON` 和 `BASKET_ACTION_PYTHON` 指定解释器。权重和动作配置可通过 `BASKET_MOTIP_CHECKPOINT`、`BASKET_ACTION_CHECKPOINT` 和 `BASKET_ACTION_CONFIG` 指定。将这些路径保存在本地环境或忽略的 `.env` 中。
 
-通过ModelScope下载官方完整快照，使用本地目标目录，避免再复制一份模型缓存。下载时冻结远端文件清单和官方SHA256到模型目录之外的manifest，检查全部选中模型文件、权重分片索引和本地图片/视频processor。相同命令可以利用ModelScope下载断点；若远端master已变更则停止，不静默混用文件。可显式指定官方tag。
-
-```bash
-conda run -n basket-qwen3 python -u -m cli.download_qwen \
-  --output-dir runtime/models/qwen/Qwen3-VL-8B-Instruct \
-  --manifest runtime/manifests/qwen3-modelscope.json
-```
-
-运行时仅从本地加载safetensors，`local_files_only=True`、`trust_remote_code=False`。图片视觉预算256–512 tokens；视频默认总视觉预算上限约2048 tokens，并限制显式抽样帧数为4–64之间的偶数。视频烟测用8帧，不代表长视频任务的时间定位或回合准确率。
-
-GPU自检会先查询其他GPU进程，忙时停止，让已有MOTIP等任务先结束；下载、模型哈希和CPU processor检查不需要占用GPU。图片与视频共用同一个模型实例，逐次推理。
-
-```bash
-conda run -n basket-qwen3 python -m cli.smoke_qwen \
-  --model-dir runtime/models/qwen/Qwen3-VL-8B-Instruct \
-  --output-dir runtime/checks/qwen3-smoke-001 \
-  --with-video
-```
-
-该检查验证质量抽样、号码JSON、缓存及视频输入/输出，不评估识别准确率。只有命令成功结束，且 `qwen-smoke.json` 的status为completed_not_accuracy_evaluated、架构为qwen3_vl、video_model_invoked为true，才完成本次功能验收。
-
-在私人配置中设置 `BASKET_QWEN_PYTHON` 和 `BASKET_QWEN_MODEL_DIR`。切换模型后的真实处理使用新的运行目录，避免混用不同模型的号码证据。
-
-## 6. 私人运行配置
-
-复制 `.env.example` 到 `.env`，将解释器改为各环境 Python 的**绝对路径**。用 `conda run -n <环境名> python -c 'import sys; print(sys.executable)'` 查看路径，不把私有机器路径提交仓库。
-
-必须配置：
-
-- `BASKET_MOTIP_PYTHON`
-- `BASKET_KPR_PYTHON`
-- `BASKET_ACTION_PYTHON`
-- `BASKET_QWEN_PYTHON`
-- `BASKET_QWEN_MODEL_DIR`
-
-权重可以使用默认 `runtime/models` 布局，也可配置 `.env.example` 中的对应变量。`BASKET_REVIEW_PYTHON` 可使用有 OpenCV 的 MOTIP Python。加载 `.env` 只接受 `BASKET_*` 赋值，不执行其中的 shell 命令。
-
-## 7. 先验收一个片段，再追加
-
-```bash
-.venv/bin/python -m cli.check_runtime --env-file .env
-.venv/bin/python -m cli.process_batch --env-file .env --match-id game-001 \
-  --input-dir runtime/data/game-001 --output-dir runtime/outputs/game-001 \
-  --limit 1 --dry-run
-.venv/bin/python -m cli.process_batch --env-file .env --match-id game-001 \
-  --input-dir runtime/data/game-001 --output-dir runtime/outputs/game-001 --limit 1
-```
-
-`check_runtime` 检查 CUDA、核心 imports、算子和指定权重路径；它不加载全部模型，最终仍需真实片段运行。确认 `batch_summary.json` 的失败列表为空、各阶段产物存在、原视频与框对齐，并人工核查号码、身份和动作。实际处理失败时 CLI 返回非零状态，细节在该片段的 `pipeline.log`。
-
-第一段通过后，用同一命令增加 `--limit` 或明确给定 selection，检查原有球员 ID 不变、重复运行不产生新档案。未知/遮挡人物可能进入待定队列，不应该为了使数量接近 10 人而放宽阈值。
-
-```bash
-.venv/bin/python -m cli.serve_web --env-file .env --host 0.0.0.0 --port 6006
-```
-
-通过租赁平台的受控端口访问网页，导入 `runtime/outputs/game-001`。服务没有登录认证，不直接暴露公网。
-
-之后再拿未用于初始化的片段检验：已有球员误匹配、新球员误归并、同人重复建档、号码拒识与误读、轨迹混人和事件归属。备份整个运行目录及 `library/players.sqlite3`，不只备份 JSON。
+先使用一个事件检查 [Link Player](link-player.md) 的时间对齐、球路、人物轨迹与动作输出，再运行 Shot 选人与重识别。CPU 自检覆盖协议和模拟输入，实际权重加载与 GPU 推理需在对应的模型环境中验证。

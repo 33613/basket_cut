@@ -6,7 +6,9 @@ from pathlib import Path
 
 SKIP = ("MOTIP/", "MMAction2/", "KPR/")
 PATTERNS = {
-    "personal_home_path": re.compile(r"/Users" + r"/[^/\s]+/|/home" + r"/[^/\s]+/"),
+    "personal_home_path": re.compile(
+        r"/Users" + r"/[^/\s]+/|/home" + r"/[^/\s]+/|/content/drive" + r"/MyDrive/"
+    ),
     "private_deployment": re.compile(r"/root" + r"/autodl|autodl" + r"-container-"),
     "cloud_operation_docs": re.compile(r"Auto" + r"DL|autodl\.com"),
     "credential_literal": re.compile(

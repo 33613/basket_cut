@@ -1,5 +1,7 @@
 # TrackID3x3 固定机位跨数据集评估
 
+MOTIP与TCEI的Indoor成对比较使用[统一TCEI入口](tcei.md#trackid-indoor-对照)，下文保留原版独立评测配置。
+
 数据根目录保留上传包的 `manifest.csv`、`checksums.sha256`、`videos/{Indoor,Outdoor}/` 与 `annotations/original/{Indoor,Outdoor}/`。当前包是 Indoor 42 条、Outdoor 12 条；这是有标注的固定机位序列范围，不将其称为已核实的官方 test 划分，不混入 SportsMOT/TeamTrack 汇总。
 
 本入口使用此前验证过的 SportsMOT 权重和 MOTIP 适配器：FP32、关闭 matmul/cuDNN TF32、PIL 预处理，短边 800、长边上限 1440；det=0.3、newborn=0.6、id=0.2、object-max、miss_tolerance=60 帧。模型一次加载，各原始视频重置 tracker，不通过 KPR/Qwen、号码、人数上限或 GT 删除预测。Indoor 与 Outdoor 的帧率不同，60 帧对应的秒数也不同，本轮保留模型原协议，不为数据集单独调参。
@@ -19,8 +21,8 @@ GT 一基帧号对应原视频按顺序解码出的第 N 帧。Indoor 示例约 
 无需 Python 长单行即可打印原上传检查状态（只读 CPU，不要求输出目录）：
 
 ```bash
-/root/autodl-tmp/env/control/bin/python -m cli.benchmark_trackid \
-  --dataset-root /root/autodl-fs/data/trackid3x3-fixed-camera --stage inspect
+runtime/env/control/bin/python -m cli.benchmark_trackid \
+  --dataset-root runtime/data/trackid3x3-fixed-camera --stage inspect
 ```
 
 ## 单 GPU 顺序运行
@@ -30,27 +32,27 @@ GT 一基帧号对应原视频按顺序解码出的第 N 帧。Indoor 示例约 
 控制环境沿用 `requirements-teamtrack.txt`，无需更改 MOTIP 的 PyTorch：
 
 ```bash
-/root/autodl-tmp/env/control/bin/python -m pip install -r requirements-teamtrack.txt
-/root/autodl-tmp/env/control/bin/python -m cli.check_trackid
+runtime/env/control/bin/python -m pip install -r requirements-teamtrack.txt
+runtime/env/control/bin/python -m cli.check_trackid
 ```
 
 首次取每个视角中帧数最少的一条**完整**序列检查转换与对齐，不截断视频，输出选择及其原始名称。`--limit-per-view 1` 的结果不能代表全部 54 条：
 
 ```bash
-/root/autodl-tmp/env/control/bin/python -u -m cli.benchmark_trackid \
-  --env-file /root/autodl-tmp/tool/manifests/basket-autodl.env \
-  --dataset-root /root/autodl-fs/data/trackid3x3-fixed-camera \
-  --output-dir /root/autodl-tmp/output/benchmarks/trackid-smoke-001 \
+runtime/env/control/bin/python -u -m cli.benchmark_trackid \
+  --env-file .env \
+  --dataset-root runtime/data/trackid3x3-fixed-camera \
+  --output-dir runtime/output/benchmarks/trackid-smoke-001 \
   --limit-per-view 1 --stage all
 ```
 
 检查 `fixed_camera/alignment/`：`gt-*.jpg` 是首/中/尾的 GT，`comparison-*.jpg` 是前 100 帧范围内的 GT（绿）与预测（红）。图片仅为展示缩放到最多 1600 像素宽；评分始终采用原图坐标。先核对两种视角的框位置、旋转方向和帧顺序，再用新输出目录运行全部序列：
 
 ```bash
-/root/autodl-tmp/env/control/bin/python -u -m cli.benchmark_trackid \
-  --env-file /root/autodl-tmp/tool/manifests/basket-autodl.env \
-  --dataset-root /root/autodl-fs/data/trackid3x3-fixed-camera \
-  --output-dir /root/autodl-tmp/output/benchmarks/trackid-all-001 \
+runtime/env/control/bin/python -u -m cli.benchmark_trackid \
+  --env-file .env \
+  --dataset-root runtime/data/trackid3x3-fixed-camera \
+  --output-dir runtime/output/benchmarks/trackid-all-001 \
   --limit-per-view 0 --stage all
 ```
 
@@ -59,8 +61,8 @@ GT 一基帧号对应原视频按顺序解码出的第 N 帧。Indoor 示例约 
 ## 指标与结果
 
 ```bash
-/root/autodl-tmp/env/control/bin/python -m cli.benchmark_trackid \
-  --output-dir /root/autodl-tmp/output/benchmarks/trackid-smoke-001 --stage status
+runtime/env/control/bin/python -m cli.benchmark_trackid \
+  --output-dir runtime/output/benchmarks/trackid-smoke-001 --stage status
 ```
 
 终端打印完整序列计数、Indoor/Outdoor 和总体指标。完成状态须通过清单、预测、完成标记与汇总校验。异常操作另保存 `last_error.json`，不会把缺失/中断的推理当完成。

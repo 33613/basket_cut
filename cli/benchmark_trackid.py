@@ -30,7 +30,7 @@ def main():
         from analysis.trackid.benchmark import status
         print(json.dumps(status(args.output_dir),ensure_ascii=False,indent=2)); return
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     settings=ExecutionSettings(); normalize_omp_threads()
     output=args.output_dir.resolve()

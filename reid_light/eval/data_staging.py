@@ -25,7 +25,7 @@ DATASET_FOLDER_NAMES = {
 def stage_ebard_zip_to_local(
     dataset_key: str,
     *,
-    drive_datasets_root: str | Path = "/content/drive/MyDrive/Basketball/Datasets",
+    drive_datasets_root: str | Path = "data",
     local_cache_root: str | Path = "/content/local_data",
     force: bool = False,
 ) -> Path:
@@ -43,7 +43,7 @@ def stage_ebard_zip_to_local(
         if src_dir.is_dir() and any(p.name != "all.zip" and not p.name.startswith(".") for p in src_dir.iterdir()):
             return src_dir
         raise FileNotFoundError(
-            f"Cannot find {zip_path}. Please verify Google Drive is mounted at /content/drive."
+            f"Cannot find {zip_path}. Set drive_datasets_root to the directory containing the dataset archives."
         )
 
     src_size = zip_path.stat().st_size

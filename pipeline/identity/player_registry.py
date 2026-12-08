@@ -100,9 +100,69 @@ class PlayerRegistry(MemoryStore):
                 return "overlapping_tracks_in_same_clip"
         return None
 
+    def ingest_reviewed(self, nodes, events=(), *, features=(), visibility=(), contract=None):
+        """Register explicit human groups, optionally with real KPR gallery evidence.
+
+        No embeddings are invented for a manual-only observation. Unnamed
+        observations remain separate; automatic matching still uses ingest().
+        """
+        if len(features):
+            part_distances(np.stack(features), np.stack(visibility))
+            if not contract:
+                raise ValueError('Feature provenance is required')
+        with self.db:
+            if contract:
+                value = json.dumps(contract, sort_keys=True)
+                if self.meta('feature_contract') not in (None, value):
+                    raise ValueError('Incompatible KPR feature space')
+                self.db.execute("INSERT OR REPLACE INTO metadata VALUES('feature_contract',?)", (value,))
+            changed = []
+            for node in nodes:
+                payload = {k: v for k, v in node.items() if k != 'feature_indices'}
+                key = str(payload.get('review_player_key') or '').strip()
+                if len(key) > 120:
+                    raise ValueError('Player key too long')
+                indices = node.get('feature_indices', [])
+                vectors = [np.asarray(features[i]).tolist() for i in indices]
+                weights = [np.asarray(visibility[i]).tolist() for i in indices]
+                stamp = digest([payload, vectors, weights])
+                old = self.db.execute('SELECT fingerprint FROM observations WHERE id=?', (node['node_id'],)).fetchone()
+                if old:
+                    if old[0] != stamp:
+                        raise ValueError('Reviewed evidence changed; use a new output directory')
+                    continue
+                player = self.db.execute('SELECT id FROM players WHERE label=? AND alias_of IS NULL', (key,)).fetchone() if key else None
+                if player:
+                    pid = player['id']
+                    members = self.db.execute('SELECT payload FROM observations WHERE player=?', (pid,))
+                    if any(self._conflict(payload, json.loads(m[0])) for m in members):
+                        raise ValueError('Reviewed player group conflicts with team/number/track evidence')
+                else:
+                    pid = self._new_player('manual_grouping' if key else 'needs_review')
+                    if key:
+                        self.db.execute('UPDATE players SET label=? WHERE id=?', (key, pid))
+                gallery = int(bool(key and vectors and not payload.get('hold_reasons')))
+                self.db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,0)', (
+                    node['node_id'], node['clip_name'], pid, pid, stamp,
+                    json.dumps(dict(payload, decision='reviewed' if key else 'unassigned'), ensure_ascii=False),
+                    json.dumps(vectors), json.dumps(weights), gallery))
+                changed.append(node['node_id'])
+            for event in events:
+                eid = 'GE-' + digest([event['clip_name'], event['event_id']])[:20]
+                value = json.dumps(event, sort_keys=True)
+                old = self.db.execute('SELECT payload FROM events WHERE id=?', (eid,)).fetchone()
+                if old and old[0] != value:
+                    raise ValueError('Registered event changed; use a new output directory')
+                if not old:
+                    self.db.execute('INSERT INTO events VALUES(?,?,?)', (eid, event['clip_name'], value))
+                    changed.append(eid)
+            if changed:
+                self._record('reviewed_ingest', {'added': changed})
+        return self.snapshot()
+
     def ingest(self, nodes, features, visibility, events, contract, *, max_distance=.2,
                novelty_distance=.5, min_margin=.05, min_common_parts=2, gallery_limit=12,
-               memory_policy=None, curation=None):
+               memory_policy=None, curation=None, template_matching=False):
         if (max_distance is not None and (not math.isfinite(max_distance) or max_distance < 0)):
             raise ValueError("Invalid match distance")
         if (not math.isfinite(novelty_distance) or novelty_distance <= (max_distance or 0)
@@ -152,11 +212,29 @@ class PlayerRegistry(MemoryStore):
                         raise ValueError("Registered identity evidence changed; use a new match/run database rather than overwrite identity history")
                     continue
                 candidates, comparable = [], []
+                eligible_players = 0
                 players = self.db.execute("SELECT * FROM players WHERE alias_of IS NULL AND status NOT IN ('needs_review','non_player') ORDER BY id").fetchall()
                 for player in ([] if memory_policy is not None else players):
                     members = self.db.execute("SELECT * FROM observations WHERE player=?", (player["id"],)).fetchall()
                     conflict = any(self._conflict(payload, json.loads(m["payload"])) for m in members)
                     galleries = [m for m in members if m["gallery"] and not m["detached"]]
+                    if template_matching and conflict:
+                        continue
+                    eligible_players += 1
+                    if template_matching:
+                        from pipeline.identity.cross_clip import supported_set_distance
+                        gallery_vectors = [f for m in galleries for f in json.loads(m['features'])]
+                        gallery_weights = [v for m in galleries for v in json.loads(m['visibility'])]
+                        distance = math.inf
+                        if gallery_vectors:
+                            current = np.asarray(vectors, dtype=np.float32)
+                            matrix = part_distances(np.concatenate([current, gallery_vectors]),
+                                np.concatenate([weights, gallery_weights]), min_common_parts=min_common_parts)
+                            distance = supported_set_distance(matrix[:len(current), len(current):])
+                        if math.isfinite(distance):
+                            comparable.append(distance)
+                            candidates.append((distance, player['id']))
+                        continue
                     distances = []
                     for member in galleries:
                         old = np.asarray(json.loads(member["features"]), dtype=np.float32)
@@ -175,12 +253,15 @@ class PlayerRegistry(MemoryStore):
                 best = candidates[0][0] if candidates else math.inf
                 second = candidates[1][0] if len(candidates) > 1 else math.inf
                 reasons = list(payload.get("hold_reasons", []))
+                if template_matching and len(vectors) < 2:
+                    reasons.append('insufficient_multiframe_identity_support')
                 if memory_policy is not None:
                     pid, decision = self._new_player("needs_review"), "pending"
                 elif (not reasons and max_distance is not None and best <= max_distance
                         and second - best >= min_margin):
                     pid, decision = candidates[0][1], "matched"
-                elif not reasons and (not players or (comparable and min(comparable) >= novelty_distance)):
+                elif not reasons and (not players or (comparable and min(comparable) >= novelty_distance)
+                        or (template_matching and not eligible_players)):
                     pid, decision = self._new_player("candidate"), "new_candidate"
                 else:
                     reasons.append("ambiguous_or_uncomparable_identity")
@@ -193,9 +274,15 @@ class PlayerRegistry(MemoryStore):
                     "min_margin": min_margin,
                     "best_comparable_distance": min(comparable) if comparable else None,
                 }
+                if template_matching:
+                    payload['match_evidence'].update(policy='mutual_visible_multiframe_v2',
+                        query_templates=len(vectors), min_support_per_side=2,
+                        matched_samples_enter_gallery=False)
                 # Fingerprint uses original evidence, not derived decision/reasons.
                 gallery_count = self.db.execute("SELECT COUNT(*) FROM observations WHERE player=? AND gallery=1", (pid,)).fetchone()[0]
                 gallery = int(decision != "pending" and gallery_count < gallery_limit)
+                if template_matching and decision == 'matched':
+                    gallery = 0  # Automatic matches cannot become self-reinforcing identity references.
                 self.db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,0)",
                     (node["node_id"], node["clip_name"], pid, pid, stamp,
                      json.dumps(payload, ensure_ascii=False), json.dumps(vectors), json.dumps(weights), gallery))

@@ -63,7 +63,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from cli.serve_web import load_environment
+from contracts.environment import load_environment
 from contracts.execution import ExecutionSettings
 overrides = {k: v for k, v in os.environ.items() if k.startswith("BASKET_")}
 if Path(".env").is_file():
@@ -866,7 +866,7 @@ def main():
     parser.add_argument("--kpr-checkpoint", type=Path, help="Local KPR sports checkpoint (.pth.tar)")
     parser.add_argument("--goal-hint", type=float, default=6.0,
                         help="Nominal cut offset in seconds, independent of the evaluation annotations")
-    parser.add_argument("--env-root", type=Path, default=Path("/root/autodl-tmp/env"))
+    parser.add_argument("--env-root", type=Path, default=Path("runtime/env"))
     parser.add_argument("--ball-checkpoint", type=Path)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--limit", type=int)

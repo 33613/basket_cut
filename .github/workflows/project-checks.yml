@@ -17,10 +17,9 @@ jobs:
       - run: python -m cli.check_person_library
       - run: python -m cli.check_qwen
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: python -m cli.check_match
       - run: python -m cli.check_gallery
       - run: python -m cli.check_tracklet_bootstrap
-      - run: python -m cli.check_web
+      - run: python -m unittest analysis.ball_selfcheck analysis.link_player_selfcheck analysis.link_ball_selfcheck analysis.goal_demo_selfcheck analysis.goal_test_export_selfcheck
       - run: pip install -r requirements-teamtrack.txt
       - run: python -m cli.check_teamtrack
       - run: python -m cli.check_sportsmot

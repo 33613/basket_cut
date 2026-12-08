@@ -17,3 +17,18 @@ __pycache__/
 *.local.toml
 .venv/
 .ruff_cache/
+
+# Local model weights, video inputs, and persistent results
+*.pt
+*.pth
+*.pth.tar
+*.safetensors
+*.onnx
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store

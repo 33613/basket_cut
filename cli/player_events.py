@@ -23,7 +23,7 @@ def main():
     parser.add_argument("--env-file", type=Path)
     args = parser.parse_args()
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     filters = {"event": args.event, "clip_id": args.clip_id, "min_score": args.min_score}
     if args.export_dir:

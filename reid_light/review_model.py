@@ -1,9 +1,20 @@
 """On-demand second opinion on the selected basketball track, using public E-BARD weights."""
 
+from math import ceil
+
 from PIL import Image
 import numpy as np
 
 from reid_light.schemas import normalize_jersey_label
+
+
+def fit_jersey_crop(image, minimum_side):
+    """Preserve the crop and its aspect ratio when a side is smaller than a vision patch."""
+    width, height = image.size
+    scale = minimum_side / min(width, height)
+    if scale <= 1:
+        return image
+    return image.resize((ceil(width * scale), ceil(height * scale)), Image.Resampling.BICUBIC)
 
 
 class EBARDReviewModel:
@@ -55,6 +66,9 @@ class EBARDReviewModel:
                 self.model_path or "GabrieleGiudici/EBQwen2.5-VL-3B",
                 torch_dtype=dtype, local_files_only=self.model_path is not None,
             ).to(self.device).eval()
+        vision = self.processor.image_processor
+        minimum_side = vision.patch_size * vision.merge_size
+        images = [fit_jersey_crop(image, minimum_side) for image in images]
         content = [{"type": "image"} for _ in images] + [{"type": "text", "text": prompt}]
         text = self.processor.apply_chat_template([{"role": "user", "content": content}],
                                                   tokenize=False, add_generation_prompt=True)

@@ -40,7 +40,7 @@ def main():
                     print(json.dumps(row, ensure_ascii=False, indent=2))
         return
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     settings = ExecutionSettings()
     checkpoint = (args.checkpoint or settings.motip_checkpoint).expanduser().resolve()

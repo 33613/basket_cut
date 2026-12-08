@@ -1,92 +1,33 @@
-# CourtVision · 篮球视频与同场球员库
+# CourtVision · 篮球射手定位与同场球员重识别
 
-先从一场比赛的长视频选取 6 个清晰短窗口，各自连续运行 MOTIP，再筛选清晰、无遮挡的人物轨迹建立候选球员库。明确的多帧队伍与号码共识作为强身份线索，KPR 辅助关联。长视频再经过 Qwen3-VL 状态观察、边界复核后切成片段，逐片段运行 MOTIP。轨迹的 KPR 外观特征与 Qwen 球衣号码证据一起更新同场球员库；SlowFast 动作按片段和轨迹关联到球员。前端以球员照片为入口，支持检索、复核与视频剪辑，并展示流程统计和已有标注的切分指标。
+给定篮球比赛视频和粗略进球时刻，先定位每个事件的射手，再用该射手的连续轨迹建立或匹配同场球员档案。输出包含局部轨迹、来源帧、选人证据及身份归档或待复核决定。
 
-```mermaid
-flowchart TD
-    S[原视频 source_video_id] --> C[Qwen 粗看窗口 → 边界复核 → 片段 clip_id]
-    S --> B[6 个清晰短窗口 → 连续 MOTIP → 无遮挡多帧队伍/号码 + KPR]
-    B --> P
-    C --> T[MOTIP：每片段独立追踪]
-    T --> Q[质量筛选，保留原始轨迹]
-    Q --> K[KPR 人物特征]
-    Q --> N[Qwen 多帧号码证据]
-    K --> P[(同场比赛球员库 player_id)]
-    N --> P
-    Q --> A[SlowFast 轨迹动作 → 事件区间]
-    A --> J[clip_id + track_id → player_id]
-    P --> J
-    J --> W[按球员、动作、片段检索 → 视频剪辑]
-```
+## 方法
 
+1. **提取证据。** MOTIP 生成逐帧人物轨迹，RF-DETR 检测球、篮筐和持球等角色，SlowFast 为人物轨迹提供投篮动作分数。三路证据使用同一原视频帧时钟。
+2. **选出射手。** Link Player 按进筐球路、接触和离手、角色支持与动作证据排序。Shot 用实际观测到的筐口时刻重锚定，对弱提名补查局部球接触，再用 `visual_contact_or_free_throw` 核查同轨证据。其他球员的轨迹为选人和遮挡判断提供上下文。
+3. **截取并清洗射手轨迹。** `through-rim-precontact` 在连续轨迹内扩展取样范围，覆盖出手前至进筐附近的可见帧。清洗阶段处理疑似轨迹跳变、遮挡和低质量画面。
+4. **建库与匹配。** 按球衣颜色分队。EBQwen 对两组画面分别读号，只有两组给出一致的有效号码时才建立强身份线索。SigLIP 在同队档案中进行外观匹配，使用距离和候选间隔过滤结果。证据不足时保留待复核。
 
-本分支包含读取现有 RF-DETR + MOTIP 轨迹的 Shot ReID 实验流程。使用 `python -m cli.shot_reid --help` 查看命令行参数，或打开 [BARD/E-BARD 评测 Notebook](notebooks/reid_light_full_pipeline.ipynb)。
+身份键限定在同一场比赛内，由球队和号码共同确定。`0` 与 `00` 分别保留。
 
-## ID 与时间
+## 本地复现
 
-| 字段 | 含义 |
+- [Link Player](docs/link-player.md)说明视频、事件时间、三路模型输出及原始选人接口。
+- [Shot 算法与回放](docs/shot-algorithm.md)说明选人策略、裁剪、双组读号、SigLIP 和 KPR 对照，以及预测与评测的边界。
+- [环境与权重接口](docs/gpu.md)列出本地算法所需的依赖和模型文件。模型、视频、标注和推理输出由运行方在本地提供。
+
+## 代码入口
+
+| 路径 | 用途 |
 | --- | --- |
-| `match_id` | 一场比赛；一份球员库只属于这一场 |
-| `source_video_id` | 原视频内容 SHA-256 派生的 `SRC-*` |
-| `clip_id` | 原视频与切分起止时间派生的 `CL-*`；切点改变则 ID 改变 |
-| `track_id` / `raw_track_ids` | MOTIP 在片段内的数字 ID；不同片段可以重复 |
-| `track_uid` / `track_uids` | `clip_id:T0000`，用于唯一定位轨迹 |
-| `local_person_id` | 片段内档案 ID `P*`，保留旧接口与审计证据 |
-| `player_id` | 同场持久化身份 `PL-*`，兼容字段为 `global_person_id` |
-| `event_id` | 动作事件 ID，关联片段、原轨迹和当前球员 |
+| `cli/link_player.py`、`pipeline/player_link/` | 生成或复用人物、球路和动作证据，输出基础提名 |
+| `cli/shot_select.py`、`reid_light/shot_nomination.py` | 从已保存的证据生成 Shot 提名 |
+| `reid_light/`、`configs/shot_reid.yaml` | 射手轨迹清洗、分队、读号、外观匹配和图库归档 |
+| `cli/shot_m01.py`、`reid_light/eval/` | 本地离线复现与评测方法 |
 
-事件 `start/end` 是片段内秒数；`source_start_s/source_end_s` 是原视频秒数。来源时间从原视频首个视频呈现时间戳开始计算，不是比赛计时器。导出片段明确转为 CFR，供现有 `frame_idx/fps` 后端使用，切点量化误差随元数据保存。
+算法参考由 Link Player 的 `0c0ee373` 和 Shot 的 `48384b7` 组成。`1ef4d57` 提供 KPR 确认门控对照。
 
-## 运行
+## 独立评测入口
 
-在仓库根目录执行。控制环境与各 GPU 环境独立，私人解释器和权重路径参考 [.env.example](.env.example)；部署见 [GPU 环境](docs/gpu.md)。控制机需要 `ffmpeg`、`ffprobe`。
-
-```bash
-bash tools/setup_control.sh
-.venv/bin/python -m cli.check_runtime --env-file .env
-.venv/bin/python -u -m cli.process_match \
-  --env-file .env --match-id game-001 \
-  --input runtime/data/game-001.mp4 \
-  --output-dir runtime/outputs/game-001
-```
-
-`--dry-run` 查看计划，不加载模型。`--stage initialize` 只测试 6 个初始化窗口，默认每个 4 秒；也可通过 `--bootstrap-windows-file` 提供六个起点秒数。`--stage segment` 只切分；`--stage process --limit 1` 先处理一个已导出片段，移除 `--limit` 后继续全部。切分参数、人工修订、断点恢复和检索剪辑见 [完整流程](docs/workflow.md)。
-
-已有短视频仍可使用 `cli.process_batch --input-dir ... --output-dir ... --match-id ...`。同一批次的历史成员不会因为本次只选部分片段而删除。单张 GPU 串行运行，Qwen 切分子进程退出后才启动 MOTIP；每片段执行：
-
-`tracking → quality → action → aggregate → identity → resolution → jersey → players → link → render → review`
-
-## 球员库与网页
-
-初始化使用原分辨率、原帧率的 FFV1 无损短窗口。每个时间层做少量检测探查，选择清晰人物较多的窗口；探查图不建立身份。每个窗口从零开始连续 MOTIP 追踪，不跨不相邻窗口保留追踪状态。人物尺寸、清晰度、画面边缘完整性和重叠率先做硬筛选，Qwen 再判断球员角色、无遮挡、队服颜色、号码和朝向。至少两个相隔 0.5 秒的清晰帧支持队伍与号码，才作为初始身份锚点；单帧号码、同号异队、冲突读数不会直接合并。自动队伍是比赛内匿名的 `KIT-*`，不能推断主客队；颜色不明确时保留待定，也可配置颜色到队伍的映射。
-
-同队同号的独立强证据可关联不同外观模式，KPR 距离保留作辅助依据。没有明确号码的清晰轨迹可以通过严格外观规则补充已有身份，尚不能关联的保留待处理。每人最多 6 个模板，同一已知朝向最多 2 个，缺少其他朝向不会阻止建库。多角度标签来自 Qwen，仍需实测核查。
-
-KPR 权重固定，增量更新数据库和外观图库。纯外观距离默认 `0.12`，有号码支持时为 `0.2`，候选差 `0.05`，均是待验证工程初值。更新、重处理、拒绝和回滚机制保留；低质量图不进入初始库，原始证据保留便于排查。球员 ID 不重新编号、不跨比赛合并。旧照片库仅保留审计与维护兼容，新流程不再使用独立照片建库，换用新输出目录测试。[参数与维护说明](docs/workflow.md#追踪身份与动作)。
-
-```bash
-.venv/bin/python -m cli.serve_web --env-file .env --host 0.0.0.0 --port 6006
-```
-
-网页“导入结果”选择长视频运行目录下的 **`results/`**。流程页显示原视频、片段时间和 Qwen 边界证据；球员库可查看原尺寸模板、朝向、队伍/号码来源，并下载初始化短窗口；支持、调整身份、检索动作，并下载动作前后各一秒或整个对应片段。号码、模型分数和处理成功均不代表准确率。服务通过平台受控端口访问。
-
-SQLite 是身份事实来源，JSON 是按修订号发布的可浏览索引。人工修正后检索和导出读取当前归属，无须重新运行模型。已注册的特征、号码或动作证据不能被静默覆盖；改变模型或切点后使用新的输出目录，保留旧数据库和证据。
-
-## 文件管理与验证
-
-| 目录 | 职责 |
-| --- | --- |
-| `pipeline/segmentation`、`pipeline/media.py` | Qwen 切分、时间映射、CPU 视频导出 |
-| `pipeline/tracking` | MOTIP、轨迹质量 |
-| `pipeline/identity` | KPR、号码证据、持久化球员库 |
-| `pipeline/action`、`adapters/mmaction2` | 原有 MultiSports SlowFast 动作方案 |
-| `contracts`、`workflows`、`cli` | 数据契约、执行编排、命令行入口 |
-| `web` | 检查、身份修正、检索与下载 |
-| `analysis` | CPU 自检、数据集评估 |
-| `MOTIP`、`MMAction2` | 保留的上游实现 |
-
-权重、环境、私人配置、原视频和输出均不提交 Git。部署目录可继续分为 `model/`、`tool/`、`env/`、`basket_cut/`、`data/`、`output/`。
-
-`cli.check_match` 实际执行合成视频的窗口切分、边界合并、来源映射、身份检索和 FFmpeg 导出；模型回答使用明确标注的合成输入。其他 CPU 检查由 `tools/setup_control.sh` 执行。真实 Qwen 切分及 MOTIP/KPR/SlowFast 联合推理需要在有空闲 GPU 时另行验证。
-
-保留独立的 [SportsMOT 原始帧评估](docs/sportsmot.md) 、[TeamTrack 评估](docs/teamtrack.md) 和 [TrackID3x3 评估](docs/trackid.md)，不把业务切分混入基准评估。模型来源：[MOTIP](https://github.com/MCG-NJU/MOTIP)、[KPR](https://github.com/VlSomers/keypoint_promptable_reidentification)、[MMAction2](https://github.com/open-mmlab/mmaction2)、[Qwen3-VL](https://github.com/QwenLM/Qwen3-VL)。
+BARD/E-BARD 的数据读取、划分及模块复现见 [ReID Notebook](notebooks/reid_light_full_pipeline.ipynb)。[SportsMOT](docs/sportsmot.md)、[TeamTrack](docs/teamtrack.md)、[TrackID](docs/trackid.md) 和 [TCEI](docs/tcei.md) 提供独立的追踪评测方法。

@@ -26,7 +26,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
         parser.error('min-free-gb must be finite and nonnegative')

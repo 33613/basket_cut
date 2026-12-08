@@ -224,7 +224,7 @@ class BatchChecks(unittest.TestCase):
             extract_videos(self.archive(['a.mp4']), self.root / 'out', max_gb=1e-10)
 
     def test_private_environment_loader_does_not_evaluate_shell(self):
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         import os
         from unittest.mock import patch
         env = self.root / 'private.env'

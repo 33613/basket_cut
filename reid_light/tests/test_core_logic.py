@@ -1412,3 +1412,15 @@ def test_precision_gallery_blocks_weak_anchors_conflicts_and_encoder_disagreemen
         tracks[:1] + tracks[-1:], teams, numbers, kpr_features, confirmation_appearances=siglip_features,
     )
     assert result["same_winner"].reason == "appearance_confirmation_missing_rival_or_features"
+
+
+
+def test_small_jersey_crop_is_enlarged_without_cropping():
+    from PIL import Image
+
+    from reid_light.review_model import fit_jersey_crop
+
+    small = Image.new("RGB", (14, 35))
+    normal = Image.new("RGB", (28, 35))
+    assert fit_jersey_crop(small, 28).size == (28, 70)
+    assert fit_jersey_crop(normal, 28) is normal

@@ -196,9 +196,8 @@ class QwenChecks(unittest.TestCase):
         self.assertFalse(backend.model.generate.call_args.kwargs['do_sample'])
         self.assertEqual(backend.processor.batch_decode.call_args.args[0].tolist(), [[3,4]])
 
-    def test_vision_probe_reuses_inputs_checks_switch_and_restores_on_failure(self):
-        from cli.probe_qwen_vision import compare, set_video_budget
-        from pipeline.identity.qwen_backend import VIDEO_BUDGET
+    def test_video_token_budget_preserves_defaults_and_validates_limits(self):
+        from pipeline.identity.qwen_backend import VIDEO_BUDGET, set_video_budget
         processor = SimpleNamespace(video_processor=SimpleNamespace(size=dict(VIDEO_BUDGET),
             patch_size=16, merge_size=2, temporal_patch_size=2))
         self.assertEqual(set_video_budget(processor, None), VIDEO_BUDGET)
@@ -208,45 +207,6 @@ class QwenChecks(unittest.TestCase):
         self.assertEqual(VIDEO_BUDGET['longest_edge'], 4194304)
         for invalid in (128, 8193, True):
             with self.assertRaises(ValueError): set_video_budget(processor, invalid)
-        class Model:
-            def __init__(self):
-                self.config = SimpleNamespace(_attn_implementation='sdpa',
-                    vision_config=SimpleNamespace(_attn_implementation='sdpa'),
-                    text_config=SimpleNamespace(_attn_implementation='sdpa'))
-            def set_attn_implementation(self, mode):
-                for config in (self.config, self.config.vision_config, self.config.text_config):
-                    config._attn_implementation = mode
-        with tempfile.TemporaryDirectory() as temporary:
-            model = Model()
-            calls = []
-            image, video = object(), object()
-            def generate(inputs, **kwargs):
-                calls.append((inputs, model.config._attn_implementation))
-                return 'synthetic response, not a visual prediction'
-            backend = SimpleNamespace(model=model, _generate=generate)
-            result = compare(backend, image, video, Path(temporary) / 'success')
-            self.assertEqual(calls, [(image, 'sdpa'), (video, 'sdpa'), (image, 'eager'), (video, 'eager')])
-            self.assertEqual(len(result['queries']), 4)
-            self.assertEqual(result['restored_attention'], result['original_attention'])
-            calls.clear()
-            result = compare(backend, image, video, Path(temporary) / 'sdpa-only', modes=('sdpa',))
-            self.assertEqual(calls, [(image, 'sdpa'), (video, 'sdpa')])
-            self.assertEqual(result['requested_attention_modes'], ['sdpa'])
-            with self.assertRaisesRegex(ValueError, 'distinct attention modes'):
-                compare(backend, image, video, Path(temporary) / 'invalid', modes=('sdpa', 'sdpa'))
-            def failure(inputs, **kwargs):
-                if model.config._attn_implementation == 'eager':
-                    raise RuntimeError('synthetic eager failure')
-                return 'saved baseline'
-            backend._generate = failure
-            output = Path(temporary) / 'failed'
-            with self.assertRaisesRegex(RuntimeError, 'synthetic eager failure'):
-                compare(backend, image, video, output)
-            saved = json.loads((output / 'attention-comparison.json').read_text())
-            self.assertEqual(saved['status'], 'failed')
-            self.assertEqual(saved['queries'][0]['raw_response'], 'saved baseline')
-            self.assertEqual(saved['queries'][-1]['error'], 'synthetic eager failure')
-            self.assertEqual(saved['restored_attention'], saved['original_attention'])
 
     def test_gpu_smoke_refuses_other_jobs_but_ignores_own_context(self):
         from pipeline.identity.qwen_backend import ensure_gpu_idle

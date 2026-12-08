@@ -977,51 +977,6 @@ class TrackletChecks(unittest.TestCase):
                     )
                 self.assertEqual(registry.snapshot()["revision"], before)
 
-    def test_bootstrap_only_frontend_serves_original_crops_and_windows(self):
-        from fastapi.testclient import TestClient
-        from web.backend import app as api
-        from web.backend.imports import import_results
-        from web.backend.settings import WebSettings
-        from web.backend.store import ProjectStore
-
-        with tempfile.TemporaryDirectory(dir=self.base) as tmp:
-            webroot = Path(tmp)
-            settings = replace(
-                WebSettings(),
-                source_root=self.base,
-                import_root=self.base,
-                output_root=webroot / "output",
-            )
-            store = ProjectStore(settings.data_root, settings.output_root)
-            project = import_results(settings, store, self.fixture_run)
-            self.assertEqual(project["videos"], [])
-            with (
-                patch.object(api, "settings", settings),
-                patch.object(api, "store", store),
-                TestClient(api.app) as client,
-            ):
-                prefix = f"/api/projects/{project['project_id']}"
-                catalog = client.get(prefix + "/person-library")
-                self.assertEqual(catalog.status_code, 200, catalog.text)
-                person = client.get(
-                    prefix
-                    + "/person-library/people/"
-                    + catalog.json()["items"][0]["global_person_id"]
-                )
-                self.assertEqual(person.status_code, 200, person.text)
-                member = person.json()["members"][0]
-                image = client.get(member["cover"]["crop_url"])
-                self.assertEqual(image.status_code, 200)
-                window = client.get(member["window_url"])
-                self.assertEqual(window.status_code, 200)
-                self.assertIn("attachment", window.headers["content-disposition"])
-                self.assertEqual(
-                    client.get(
-                        prefix + "/bootstrap-tracklet-media/unknown.png"
-                    ).status_code,
-                    404,
-                )
-
     def test_zero_accepted_audit_preserves_native_crops_and_original_evidence(self):
         import tarfile
         from collections import defaultdict

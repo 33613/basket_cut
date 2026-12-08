@@ -18,7 +18,7 @@ def main():
     p.add_argument('--device', default='cuda:0')
     args = p.parse_args()
     if args.env_file:
-        from cli.serve_web import load_environment
+        from contracts.environment import load_environment
         load_environment(args.env_file)
     settings = ExecutionSettings()
     if args.stage in ('evaluate', 'all'):
